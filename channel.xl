@@ -1,0 +1,177 @@
+// Channel: the byte stream to the server, in plain text or TLS, cut into messages.
+from "std" import String, Result, TlsConn, TlsTransport, tlsClientOver, tlsRead, tlsWrite, tlsClose, tlsErrorText
+from "std/tls" import trustErrorText, TLS_ERR_CERT
+from "std" import TLS_OK, TLS_ERR_IO, TLS_1_2, TLS_1_3, format, fromC, fromParts
+from "std/encoding/endian" import readBe
+from "std/sys" import sysSetNoDelay
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import TcpStream, connectTcp
+from "github.com/hasirciogluhq/xl-fiber/fiber" import ERR_CLOSED
+from "error" import PgError, ErrorKind, ioError
+from "wire" import Message, MAX_MESSAGE, putSslRequest
+
+define CHUNK = 65536
+define TLS_CHUNK = 16384            // the most a TLS record holds, so none is ever left over in the TLS layer
+
+/// It must stay where it is: the TLS layer keeps its address. `openChannel` puts it on the heap.
+export class Channel {
+    ctx: *FiberContext
+    tcp: TcpStream
+    tls: TlsConn
+    secure: bool
+    failure: i32            // why the socket under the TLS layer failed
+    ahead: String           // received; from `taken` on not yet handed out
+    taken: usize
+    out: String             // messages waiting for `flush`
+
+    fn init(self, ctx: *FiberContext, tcp: TcpStream) {
+        self.ctx = ctx
+        self.tcp = tcp
+        sysSetNoDelay(self.tcp.sock.fd, true)
+    }
+
+    fn drop(self) { self.close() }
+
+    fn close(self) {
+        if self.secure { tlsClose(&self.tls) }
+        self.secure = false
+        self.tcp.close()
+    }
+
+    fn isOpen(self) -> bool { return self.tcp.isOpen() }
+
+    /// Sends what is in `out`.
+    fn flush(self) -> Result<bool, PgError> {
+        if self.secure {
+            local ok := tlsWrite(&self.tls, self.out.cstr(), self.out.length())
+            self.out.clear()
+            return ok ? Result.Ok(true) : Result.Err(self.tlsError("sending", TLS_ERR_IO))
+        }
+        local r := self.tcp.write(&self.out)
+        self.out.clear()
+        switch r {
+            case Result.Ok(n) { return Result.Ok(true) }
+            case Result.Err(code) { return Result.Err(ioError("sending", code)) }
+        }
+    }
+
+    /// The next message, into `m`. An interrupted wait loses nothing that was received in plain text.
+    fn next(self, m: *Message) -> Result<bool, PgError> {
+        while true {
+            local have := self.ahead.length() - self.taken
+            if have >= 5 {
+                local len := readBe(&self.ahead, self.taken + 1, 4).unwrap() as usize
+                if len < 4 || len > MAX_MESSAGE { return Result.Err(PgError(ErrorKind.Protocol, "a message with an impossible length")) }
+                if have > len {
+                    m.kind = self.ahead.at(self.taken)
+                    m.body.clear()
+                    m.body.append(self.ahead.asStr()[self.taken + 5..self.taken + 1 + len])
+                    self.taken += 1 + len
+                    return Result.Ok(true)
+                }
+            }
+            self.fill()?
+        }
+        return Result.Ok(false)
+    }
+
+    /// Whether `next` can go on without waiting for the network.
+    fn pending(self) -> bool {
+        return self.taken < self.ahead.length() || self.tls.plainLen > 0 || self.tcp.buffered() > 0
+    }
+
+    /// Suspends until something arrives; an interruption here leaves the connection usable, also with TLS.
+    fn await(self) -> Result<bool, PgError> {
+        if self.pending() { return Result.Ok(true) }
+        if !self.isOpen() { return Result.Err(ioError("waiting", ERR_CLOSED)) }
+        local r := self.ctx.awaitIo(self.tcp.sock.fd, false)
+        return r == 0 ? Result.Ok(true) : Result.Err(ioError("waiting", r as i32))
+    }
+
+    /// Receives more into `ahead`.
+    fn fill(self) -> Result<bool, PgError> {
+        if self.taken == self.ahead.length() {
+            self.ahead.clear()
+            self.taken = 0
+        } else if self.taken >= CHUNK {
+            self.ahead = self.ahead.slice(self.taken, self.ahead.length() - self.taken)
+            self.taken = 0
+        }
+        if self.secure {
+            self.ahead.reserve(self.ahead.length() + TLS_CHUNK)
+            local n := tlsRead(&self.tls, &self.ahead.ptr[self.ahead.len], TLS_CHUNK)
+            if n < 0 { return Result.Err(self.tlsError("receiving", n as i32)) }
+            if n == 0 { return Result.Err(PgError(ErrorKind.Io, "receiving: the server closed the connection")) }
+            self.ahead.len += n as usize
+            self.ahead.ptr[self.ahead.len] = 0
+            return Result.Ok(true)
+        }
+        switch self.tcp.read(&self.ahead, CHUNK) {
+            case Result.Ok(n) {
+                if n == 0 { return Result.Err(PgError(ErrorKind.Io, "receiving: the server closed the connection")) }
+                return Result.Ok(true)
+            }
+            case Result.Err(code) { return Result.Err(ioError("receiving", code)) }
+        }
+    }
+
+    /// Asks the server for TLS and switches to it. False when the server has none.
+    fn startTls(self, host: *String) -> Result<bool, PgError> {
+        putSslRequest(&self.out)
+        self.flush()?
+        local answer := String()
+        switch self.tcp.readExact(&answer, 1) {
+            case Result.Ok(n) { }
+            case Result.Err(code) { return Result.Err(ioError("asking for TLS", code)) }
+        }
+        if answer.at(0) != b'S' { return Result.Ok(false) }
+        // Bytes that came with the answer were not encrypted: someone on the way put them there (CVE-2021-23222).
+        if self.tcp.buffered() > 0 { return Result.Err(PgError(ErrorKind.Tls, "data in plain text after the start of TLS")) }
+        local over: TlsTransport = self
+        self.secure = true
+        local r := tlsClientOver(&self.tls, over, host.cstr(), TLS_1_2, TLS_1_3)
+        if r != TLS_OK { return Result.Err(self.tlsError("the TLS handshake", r)) }
+        return Result.Ok(true)
+    }
+
+    fn tlsError(self, what: str, code: i32) -> PgError {
+        if self.failure != 0 { return ioError(what, self.failure) }
+        if code == TLS_ERR_CERT { return PgError(ErrorKind.Tls, format("{}: {}", what, fromC(trustErrorText(self.tls.trust)))) }
+        return PgError(ErrorKind.Tls, format("{}: {}", what, fromC(tlsErrorText(code))))
+    }
+}
+
+/// What the TLS layer reads and writes.
+impl TlsTransport for Channel {
+    fn read(self, buf: *u8, n: usize) -> isize {
+        local s := String()
+        switch self.tcp.read(&s, n) {
+            case Result.Ok(got) {
+                for i in 0..got { buf[i] = s.ptr[i] }
+                return got as isize
+            }
+            case Result.Err(code) {
+                self.failure = code
+                return -1
+            }
+        }
+    }
+
+    fn write(self, data: *u8, n: usize) -> bool {
+        if !self.ctx.inFiber() { return false }         // closing down after the context has ended: only a farewell is lost
+        switch self.tcp.write(String(fromParts(data, n))) {
+            case Result.Ok(sent) { return true }
+            case Result.Err(code) {
+                self.failure = code
+                return false
+            }
+        }
+    }
+}
+
+export fn openChannel(ctx: *FiberContext, host: *String, port: u16) -> Result<*Channel, PgError> {
+    switch connectTcp(ctx, host.clone(), port) {
+        case Result.Ok(tcp) { return Result.Ok(new Channel(ctx, tcp)) }
+        case Result.Err(code) { return Result.Err(ioError(format("connecting to {}:{}", host, port).asStr(), code)) }
+    }
+}

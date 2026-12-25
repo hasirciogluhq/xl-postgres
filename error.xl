@@ -1,0 +1,114 @@
+// PgError: everything that can go wrong, from a refused connection to a violated constraint.
+from "std" import String, Result, Display, fmtAppend, format
+from "github.com/hasirciogluhq/xl-fiber/fiber" import ERR_TIMED_OUT, ERR_CANCELLED, ERR_CLOSED
+from "github.com/hasirciogluhq/xl-fiber/net" import ERR_END, ERR_NOT_FOUND
+
+export enum ErrorKind: i32 {
+    Server          // PostgreSQL reported it: `code` is the SQLSTATE
+    Config          // the connection URL is wrong
+    Io              // the network failed, or the server cannot be reached
+    Tls             // no TLS connection could be made
+    Auth            // the server asks for a login that is not supported, or could not prove that it knows the password
+    Protocol        // the server sent something that is not the protocol
+    Closed          // the connection or the pool is closed
+    Busy            // another fiber, or an open stream or COPY, is using the connection
+    TimedOut        // an enclosing `timeout`, or a time limit of the pool or the configuration, ran out
+    Cancelled       // the task was cancelled
+    Decode          // a column does not have the type that was asked for
+    NoRows          // a row was asked for and there is none
+    Aborted         // COMMIT of a transaction that had failed: PostgreSQL rolled it back
+}
+
+/// An error. `code` and the fields after `message` are only filled in when `kind` is `Server`, and not all of them always
+/// (https://www.postgresql.org/docs/current/protocol-error-fields.html). Notices of the server have the same fields.
+export class PgError {
+    kind: ErrorKind
+    message: String
+    code: String            // SQLSTATE, five characters: https://www.postgresql.org/docs/current/errcodes-appendix.html
+    severity: String        // ERROR, FATAL, PANIC; for a notice WARNING, NOTICE, INFO, ...
+    detail: String
+    hint: String
+    context: String         // the call stack inside the server
+    schema: String
+    table: String
+    column: String
+    dataType: String
+    constraint: String
+    position: i32           // of the error in the SQL text, in characters from 1; 0 when unknown
+
+    fn init(self, kind: ErrorKind, message: str) {
+        self.kind = kind
+        self.message = String(message)
+    }
+
+    fn init(self, kind: ErrorKind, message: String) {
+        self.kind = kind
+        self.message = message
+    }
+
+    /// Whether the server reported SQLSTATE `code`, or a code of the class `code` when it has two characters.
+    fn is(self, code: str) -> bool {
+        return self.kind == ErrorKind.Server && (code.len == 2 ? self.code.startsWith(code) : self.code.equals(code))
+    }
+
+    fn isUniqueViolation(self) -> bool { return self.is("23505") }
+    fn isForeignKeyViolation(self) -> bool { return self.is("23503") }
+    fn isNotNullViolation(self) -> bool { return self.is("23502") }
+    fn isCheckViolation(self) -> bool { return self.is("23514") }
+
+    /// Whether the same transaction may well succeed when it is run again: a serialization failure or a deadlock.
+    fn isRetryable(self) -> bool { return self.is("40001") || self.is("40P01") }
+
+    /// Everything known about the error as text.
+    fn text(self) -> String {
+        local out := String()
+        if self.kind == ErrorKind.Server {
+            fmtAppend(&out, "{} {}: {}", &self.severity, &self.code, &self.message)
+            if self.position > 0 { fmtAppend(&out, " (at character {})", self.position) }
+            if self.detail.length() > 0 { fmtAppend(&out, "\n  detail: {}", &self.detail) }
+            if self.hint.length() > 0 { fmtAppend(&out, "\n  hint: {}", &self.hint) }
+            if self.context.length() > 0 { fmtAppend(&out, "\n  context: {}", &self.context) }
+            return out
+        }
+        out.append(&self.message)
+        return out
+    }
+
+    fn clone(self) -> PgError {
+        local e := PgError(self.kind, self.message.clone())
+        e.code = self.code.clone()
+        e.severity = self.severity.clone()
+        e.detail = self.detail.clone()
+        e.hint = self.hint.clone()
+        e.context = self.context.clone()
+        e.schema = self.schema.clone()
+        e.table = self.table.clone()
+        e.column = self.column.clone()
+        e.dataType = self.dataType.clone()
+        e.constraint = self.constraint.clone()
+        e.position = self.position
+        return e
+    }
+}
+
+impl Display for PgError {
+    fn display(self, out: *String) { out.append(self.text()) }
+}
+
+/// Whether `r` is an error of the kind `kind`; `r` keeps it.
+export fn failedWith<T>(r: *Result<T, PgError>, kind: ErrorKind) -> bool {
+    switch *r {
+        case Result.Ok(v) { return false }
+        case Result.Err(e) { return e.kind == kind }
+    }
+}
+
+/// The error for a failed I/O call of xl-fiber. `what` says what was going on.
+export fn ioError(what: str, code: i32) -> PgError {
+    if code == ERR_TIMED_OUT { return PgError(ErrorKind.TimedOut, format("{}: timed out", what)) }
+    if code == ERR_CANCELLED { return PgError(ErrorKind.Cancelled, format("{}: the task was cancelled", what)) }
+    if code == ERR_CLOSED { return PgError(ErrorKind.Closed, format("{}: the connection was closed", what)) }
+    if code == ERR_END { return PgError(ErrorKind.Io, format("{}: the server closed the connection", what)) }
+    if code == ERR_NOT_FOUND { return PgError(ErrorKind.Io, format("{}: the host name has no address", what)) }
+    return PgError(ErrorKind.Io, format("{}: OS error {}", what, 0 - code))
+}

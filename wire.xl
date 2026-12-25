@@ -1,0 +1,272 @@
+// The frontend/backend protocol, version 3.0 (https://www.postgresql.org/docs/current/protocol-message-formats.html): building the
+// messages of the client and reading those of the server. Nothing here does I/O.
+from "std" import String, Vec, Option, toU64
+from "std/encoding/endian" import putBe
+from "config" import Config
+from "error" import PgError, ErrorKind
+
+export define PROTOCOL = 196608             // 3.0
+export define SSL_REQUEST = 80877103        // 1234.5679
+export define CANCEL_REQUEST = 80877102     // 1234.5678
+export define MAX_MESSAGE = 1073741824      // the server never sends a longer one
+
+/// Overwrites the four bytes at `at` with `v`, big-endian.
+fn patch(out: *String, at: usize, v: usize) {
+    for i in 0..4 { out.ptr[at + i as usize] = ((v >> ((3 - i) * 8) as usize) & 0xff) as u8 }
+}
+
+/// Starts a message of type `kind` (0 for the first one of a connection, which has none). Give the result to `endMessage`.
+export fn beginMessage(out: *String, kind: u8) -> usize {
+    if kind != 0 { out.push(kind) }
+    putBe(out, 0, 4)
+    return out.length() - 4
+}
+
+/// Ends the message that starts at `at`: its length, which counts itself, is known now.
+export fn endMessage(out: *String, at: usize) { patch(out, at, out.length() - at) }
+
+/// A zero-terminated string.
+export fn putText(out: *String, s: str) {
+    out.append(s)
+    out.push(0)
+}
+
+/// A message without a body: Sync `S`, Flush `H`, Terminate `X`, CopyDone `c`.
+export fn putEmpty(out: *String, kind: u8) { endMessage(out, beginMessage(out, kind)) }
+
+fn putSetting(out: *String, name: str, value: str) {
+    putText(out, name)
+    putText(out, value)
+}
+
+/// StartupMessage. The text settings the decoders rely on are fixed here.
+export fn putStartup(out: *String, c: *Config) {
+    local at := beginMessage(out, 0)
+    putBe(out, PROTOCOL, 4)
+    putSetting(out, "user", c.user.asStr())
+    if c.database.length() > 0 { putSetting(out, "database", c.database.asStr()) }
+    if c.applicationName.length() > 0 { putSetting(out, "application_name", c.applicationName.asStr()) }
+    putSetting(out, "client_encoding", "UTF8")
+    putSetting(out, "DateStyle", "ISO")
+    for s in c.settings { putSetting(out, s.0.asStr(), s.1.asStr()) }
+    out.push(0)
+    endMessage(out, at)
+}
+
+export fn putSslRequest(out: *String) {
+    local at := beginMessage(out, 0)
+    putBe(out, SSL_REQUEST, 4)
+    endMessage(out, at)
+}
+
+export fn putCancel(out: *String, pid: u32, key: *String) {
+    local at := beginMessage(out, 0)
+    putBe(out, CANCEL_REQUEST, 4)
+    putBe(out, pid as u64, 4)
+    out.append(key)
+    endMessage(out, at)
+}
+
+/// PasswordMessage: a clear-text or MD5 password.
+export fn putPassword(out: *String, password: *String) {
+    local at := beginMessage(out, b'p')
+    putText(out, password.asStr())
+    endMessage(out, at)
+}
+
+/// SASLInitialResponse.
+export fn putSaslFirst(out: *String, mechanism: str, data: *String) {
+    local at := beginMessage(out, b'p')
+    putText(out, mechanism)
+    putBe(out, data.length() as u64, 4)
+    out.append(data)
+    endMessage(out, at)
+}
+
+/// SASLResponse.
+export fn putSaslNext(out: *String, data: *String) {
+    local at := beginMessage(out, b'p')
+    out.append(data)
+    endMessage(out, at)
+}
+
+/// Query: the simple protocol, one or more statements as text.
+export fn putQuery(out: *String, sql: str) {
+    local at := beginMessage(out, b'Q')
+    putText(out, sql)
+    endMessage(out, at)
+}
+
+/// Parse, with the types of all parameters left to the server.
+export fn putParse(out: *String, name: str, sql: str) {
+    local at := beginMessage(out, b'P')
+    putText(out, name)
+    putText(out, sql)
+    putBe(out, 0, 2)
+    endMessage(out, at)
+}
+
+/// Describe the unnamed portal: its RowDescription, or NoData.
+export fn putDescribePortal(out: *String) {
+    local at := beginMessage(out, b'D')
+    out.push(b'P')
+    out.push(0)
+    endMessage(out, at)
+}
+
+/// Execute the unnamed portal, for at most `rows` rows (0: all of them).
+export fn putExecute(out: *String, rows: u32) {
+    local at := beginMessage(out, b'E')
+    out.push(0)
+    putBe(out, rows as u64, 4)
+    endMessage(out, at)
+}
+
+/// Close the prepared statement `name`.
+export fn putCloseStatement(out: *String, name: str) {
+    local at := beginMessage(out, b'C')
+    out.push(b'S')
+    putText(out, name)
+    endMessage(out, at)
+}
+
+export fn putCopyData(out: *String, data: str) {
+    local at := beginMessage(out, b'd')
+    out.append(data)
+    endMessage(out, at)
+}
+
+export fn putCopyFail(out: *String, reason: str) {
+    local at := beginMessage(out, b'f')
+    putText(out, reason)
+    endMessage(out, at)
+}
+
+/// One message of the server. The same object is filled again and again.
+export class Message {
+    kind: u8
+    body: String
+
+    fn init(self) { }
+    fn reader(self) -> Reader { return Reader { s: self.body.asStr(), at: 0, ok: true } }
+}
+
+/// Reads the fields of a message body in order. Reading past the end gives zeros and clears `ok`.
+export struct Reader { s: str, at: usize, ok: bool }
+
+impl Reader {
+    fn left(self: *Reader) -> usize { return self.s.len - self.at }
+
+    fn number(self: *Reader, n: usize) -> u64 {
+        local v: u64 = 0
+        if self.left() < n {
+            self.ok = false
+            self.at = self.s.len
+            return 0
+        }
+        for i in 0..n { v = (v << 8) | self.s[self.at + i] as u64 }
+        self.at += n
+        return v
+    }
+
+    fn byte(self: *Reader) -> u8 { return self.number(1) as u8 }
+    fn short(self: *Reader) -> usize { return self.number(2) as usize }
+    fn word(self: *Reader) -> u32 { return self.number(4) as u32 }
+
+    /// A zero-terminated string.
+    fn text(self: *Reader) -> str {
+        local first := self.at
+        for i in first..self.s.len {
+            if self.s[i] == 0 {
+                self.at = i + 1
+                return self.s[first..i]
+            }
+        }
+        self.ok = false
+        self.at = self.s.len
+        return ""
+    }
+
+    fn bytes(self: *Reader, n: usize) -> str {
+        if self.left() < n {
+            self.ok = false
+            self.at = self.s.len
+            return ""
+        }
+        self.at += n
+        return self.s[self.at - n..self.at]
+    }
+
+    fn rest(self: *Reader) -> str { return self.bytes(self.left()) }
+}
+
+/// A column of a result.
+export class Column {
+    name: String
+    table: u32              // OID of the table it comes from, 0 when it is computed
+    attribute: i32          // its number in that table
+    oid: u32                // of its type; the constants are in types.xl
+    modifier: i32           // such as the length of varchar(n), -1 when there is none
+    binary: bool            // the format the server announced
+
+    fn init(self) { }
+}
+
+/// RowDescription. None when it is malformed.
+export fn readColumns(m: *Message) -> Option<Vec<Column>> {
+    local r := m.reader()
+    local out := Vec<Column>()
+    for i in 0..r.short() {
+        local c := Column()
+        c.name = String(r.text())
+        c.table = r.word()
+        c.attribute = r.short() as i32
+        c.oid = r.word()
+        r.short()
+        c.modifier = r.word() as i32
+        c.binary = r.short() == 1
+        if !r.ok { return Option.None }
+        out.push(c)
+    }
+    return Option.Some(out)
+}
+
+/// ErrorResponse or NoticeResponse.
+export fn readError(m: *Message) -> PgError {
+    local r := m.reader()
+    local e := PgError(ErrorKind.Server, "")
+    while r.ok {
+        local field := r.byte()
+        if field == 0 { break }
+        local value := String(r.text())
+        switch field {
+            case b'S' { if e.severity.length() == 0 { e.severity = value } }
+            case b'V' { e.severity = value }           // the same, never translated
+            case b'C' { e.code = value }
+            case b'M' { e.message = value }
+            case b'D' { e.detail = value }
+            case b'H' { e.hint = value }
+            case b'W' { e.context = value }
+            case b's' { e.schema = value }
+            case b't' { e.table = value }
+            case b'c' { e.column = value }
+            case b'd' { e.dataType = value }
+            case b'n' { e.constraint = value }
+            case b'P' {
+                local n: u64 = 0
+                if toU64(&value, &n) { e.position = n as i32 }
+            }
+            default { }
+        }
+    }
+    return e
+}
+
+/// The number of rows a CommandComplete tag names ("INSERT 0 5", "SELECT 3"); 0 when it names none.
+export fn tagRows(tag: str) -> u64 {
+    local n: u64 = 0
+    local start := tag.len
+    while start > 0 && tag[start - 1] >= b'0' && tag[start - 1] <= b'9' { start-- }
+    for i in start..tag.len { n = n * 10 + (tag[i] - b'0') as u64 }
+    return n
+}

@@ -1,0 +1,165 @@
+// The parameters of a statement: `params(42, "ada", &birthday)` for $1, $2, $3.
+//
+// Values go to the server as text with no type given, so it takes the type each parameter has in the statement, exactly as it does for a
+// quoted literal. That is why an i32 fits a bigint or numeric column, and a String a json, inet or enum one. Only bytea is sent as binary.
+from "std" import String, Vec, Option, toString
+from "std/encoding/endian" import putBe
+
+/// A value that can be a parameter. An `impl ToSql for Mine` calls one of `text`, `binary` and `null` of `out`, once.
+export interface ToSql {
+    fn toSql(self, out: *Params)
+}
+
+/// Parameters, encoded as the Bind message wants them.
+export class Params {
+    count: usize
+    formats: String         // two bytes for each: 0 text, 1 binary
+    values: String          // length and bytes of each
+    depth: usize            // inside so many arrays
+    started: bool           // the innermost of them has an element
+    arrayAt: usize          // where the outermost one's length goes
+
+    fn init(self) { }
+
+    /// The value is `s`, written as in a quoted SQL literal of its type.
+    fn text(self, s: str) {
+        if self.depth > 0 { return self.element(s) }
+        self.add(0, s)
+    }
+
+    /// The value is `s` in the binary format of its type.
+    fn binary(self, s: str) {
+        if self.depth == 0 { return self.add(1, s) }
+        local hex := String("\\x")              // an array is text, and so are its elements; only bytea gets here
+        hexInto(&hex, s)
+        self.element(hex.asStr())
+    }
+
+    /// The value is NULL.
+    fn null(self) {
+        if self.depth > 0 {
+            self.comma()
+            self.values.append("NULL")
+            return
+        }
+        self.count++
+        putBe(&self.formats, 0, 2)
+        putBe(&self.values, 0xffffffff, 4)
+    }
+
+    /// The values until the matching `endArray` are the elements of an array.
+    fn beginArray(self) {
+        if self.depth == 0 {
+            self.count++
+            putBe(&self.formats, 0, 2)
+            self.arrayAt = self.values.length()
+            putBe(&self.values, 0, 4)
+        } else {
+            self.comma()
+        }
+        self.values.push(b'{')
+        self.depth++
+        self.started = false
+    }
+
+    fn endArray(self) {
+        self.values.push(b'}')
+        self.depth--
+        self.started = true
+        if self.depth == 0 {
+            local n := self.values.length() - self.arrayAt - 4
+            for i in 0..4 { self.values.ptr[self.arrayAt + i as usize] = ((n >> ((3 - i) * 8) as usize) & 0xff) as u8 }
+        }
+    }
+
+    fn add(self, format: u64, s: str) {
+        self.count++
+        putBe(&self.formats, format, 2)
+        putBe(&self.values, s.len as u64, 4)
+        self.values.append(s)
+    }
+
+    fn comma(self) {
+        if self.started { self.values.push(b',') }
+        self.started = true
+    }
+
+    /// An element is always quoted, so that it is never read as NULL or as a delimiter.
+    fn element(self, s: str) {
+        self.comma()
+        self.values.push(b'"')
+        for i in 0..s.len {
+            if s[i] == b'"' || s[i] == b'\\' { self.values.push(b'\\') }
+            self.values.push(s[i])
+        }
+        self.values.push(b'"')
+    }
+}
+
+export fn hexInto(out: *String, s: str) {
+    local digits := "0123456789abcdef"
+    out.reserve(out.length() + s.len * 2)
+    for i in 0..s.len {
+        out.push(digits[(s[i] >> 4) as usize])
+        out.push(digits[(s[i] & 15) as usize])
+    }
+}
+
+/// The values for $1, $2, ... in order. Values with a destructor are passed by address: `params(id, &name)`.
+export fn params(..args) -> Params {
+    local p := Params()
+    for a in args { a.toSql(&p) }
+    return p
+}
+
+impl ToSql for str { fn toSql(self, out: *Params) { out.text(*self) } }
+impl ToSql for String { fn toSql(self, out: *Params) { out.text(self.asStr()) } }
+impl ToSql for bool { fn toSql(self, out: *Params) { out.text(*self ? "t" : "f") } }
+impl ToSql for i8 { fn toSql(self, out: *Params) { signed(out, *self as i64) } }
+impl ToSql for i16 { fn toSql(self, out: *Params) { signed(out, *self as i64) } }
+impl ToSql for i32 { fn toSql(self, out: *Params) { signed(out, *self as i64) } }
+impl ToSql for i64 { fn toSql(self, out: *Params) { signed(out, *self) } }
+impl ToSql for u8 { fn toSql(self, out: *Params) { unsigned(out, *self as u64) } }
+impl ToSql for u16 { fn toSql(self, out: *Params) { unsigned(out, *self as u64) } }
+impl ToSql for u32 { fn toSql(self, out: *Params) { unsigned(out, *self as u64) } }
+impl ToSql for u64 { fn toSql(self, out: *Params) { unsigned(out, *self) } }
+impl ToSql for usize { fn toSql(self, out: *Params) { unsigned(out, *self as u64) } }
+impl ToSql for f32 { fn toSql(self, out: *Params) { float(out, *self as f64) } }
+impl ToSql for f64 { fn toSql(self, out: *Params) { float(out, *self) } }
+
+fn signed(out: *Params, v: i64) {
+    local s := toString(v)
+    out.text(s.asStr())
+}
+
+fn unsigned(out: *Params, v: u64) {
+    local s := toString(v)
+    out.text(s.asStr())
+}
+
+/// The shortest digits that read back as `v`.
+fn float(out: *Params, v: f64) {
+    if v != v { return out.text("NaN") }
+    if v - v != 0.0 { return out.text(v > 0.0 ? "Infinity" : "-Infinity") }
+    local s := toString(v)
+    out.text(s.asStr())
+}
+
+/// None is NULL.
+impl<T: ToSql> ToSql for Option<T> {
+    fn toSql(self, out: *Params) {
+        switch *self {
+            case Option.Some(v) { v.toSql(out) }
+            case Option.None { out.null() }
+        }
+    }
+}
+
+/// An array: `where id = any($1)`.
+impl<T: ToSql> ToSql for Vec<T> {
+    fn toSql(self, out: *Params) {
+        out.beginArray()
+        for v in self { (*v).toSql(out) }
+        out.endArray()
+    }
+}
