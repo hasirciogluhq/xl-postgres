@@ -1,0 +1,19 @@
+name: release
+
+# release-please keeps one release pull request open on main; merging it tags the commit and creates the GitHub release, and
+# `xl pkg install` takes the package from that tag (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/). The repository
+# setting "Allow GitHub Actions to create and approve pull requests" (Settings, Actions, General) must be on.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  release:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-release.yml@ci-v0

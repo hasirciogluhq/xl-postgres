@@ -37,5 +37,5 @@ An asynchronous PostgreSQL driver with a connection pool for xlang, on xl-fiber.
 
 ## Test
 
-`test/run.sh <xlc> <xl-std/src> <xl-fiber> <xl-color>`; `PGIMAGE=postgres:14` picks a version. A running server from
+`test/run.sh` with `xl` on PATH; `PGIMAGE=postgres:14` picks a version. A running server from
 `test/server.sh start <dir>` serves single tests: export the `XLPG_*` lines it prints.
