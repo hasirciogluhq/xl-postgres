@@ -1,0 +1,105 @@
+name: ci
+
+# Runs test/run.sh against real PostgreSQL servers: every major version from 10 on, and the newest one on every host.
+# The toolchain is the one pinned in toolchain.env.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, PostgreSQL ${{ matrix.postgres }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-off: the macOS runners are too short for now; add macos-15 and macos-15-intel (PostgreSQL from Homebrew) to turn them on.
+        os: [ubuntu-24.04]
+        # 15 and newer are the versions the PostgreSQL project supports: https://www.postgresql.org/support/versioning/
+        postgres: ["19", "18", "17", "16", "15", "14", "13", "12", "11", "10"]
+        include:
+          - os: ubuntu-24.04-arm
+            postgres: "19"
+          - os: windows-2025
+            postgres: preinstalled
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read toolchain.env
+        run: grep -v '^#' toolchain.env >>"$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-std
+          ref: ${{ env.STD_REF }}
+          path: .deps/xl-std
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-fiber
+          ref: ${{ env.FIBER_REF }}
+          path: .deps/xl-fiber
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-color
+          ref: ${{ env.COLOR_REF }}
+          path: .deps/xl-color
+      - name: Install xlc
+        run: .deps/xl-std/.github/scripts/install-xlc.sh
+      - name: test/run.sh
+        run: |
+          [ "$RUNNER_OS" = Windows ] || export PGIMAGE=postgres:${{ matrix.postgres }}
+          test/run.sh xlc .deps/xl-std/src .deps/xl-fiber .deps/xl-color
+
+  # The macOS code has no runner for now; at least it must type-check.
+  check:
+    name: type-check (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read toolchain.env
+        run: grep -v '^#' toolchain.env >>"$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-std
+          ref: ${{ env.STD_REF }}
+          path: .deps/xl-std
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-fiber
+          ref: ${{ env.FIBER_REF }}
+          path: .deps/xl-fiber
+      - uses: actions/checkout@v4
+        with:
+          repository: hasirciogluhq/xl-color
+          ref: ${{ env.COLOR_REF }}
+          path: .deps/xl-color
+      - name: Install xlc
+        run: .deps/xl-std/.github/scripts/install-xlc.sh
+      - name: xlc --check
+        run: |
+          for f in index.xl test/*.test.xl examples/*.xl; do
+            echo "$f"
+            xlc "$f" --check --target ${{ matrix.target }} -M std=.deps/xl-std/src --import std \
+              -M github.com/hasirciogluhq/xl-postgres=. -M github.com/hasirciogluhq/xl-fiber=.deps/xl-fiber \
+              -M github.com/hasirciogluhq/xl-color=.deps/xl-color -DfeatureDefaultAllocator=true
+          done
