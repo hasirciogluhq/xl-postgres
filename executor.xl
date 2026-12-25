@@ -1,0 +1,549 @@
+// Executor: running statements. Connection, PooledConnection and Transaction are all executors, so a function that takes a `*Executor`
+// works with each of them: `createUser(&tx as *Executor, "ada")`.
+from "std" import String, Vec, Option, Result, format, toString
+from "std/encoding/endian" import readBe
+from "error" import PgError, ErrorKind, failedWith
+from "params" import Params, hexInto
+from "values" import FromSql, blank
+from "rows" import Rows, Row
+from "session" import Session, Pending, Outcome, Notification, CancelToken
+from "wire" import putEmpty, putExecute, putQuery, putCopyData, putCopyFail
+
+define WINDOW = 32768               // bytes of a batch sent before its answers are read; both ends' socket buffers hold more
+define COPY_CHUNK = 65536
+
+export enum Isolation: i32 {
+    Default             // default_transaction_isolation, normally read committed
+    ReadCommitted
+    RepeatableRead
+    Serializable
+}
+
+/// How a transaction starts. `TxOptions { isolation: Isolation.Serializable }`.
+export struct TxOptions { isolation: Isolation, readOnly: bool, deferrable: bool }
+
+/// A type that is made from a row; `@fromRow` writes the impl for a class or a struct.
+export interface FromRow {
+    fn fromRow(self, row: *Row) -> Option<PgError>
+}
+
+/// Statements that are sent together, in one round trip as long as they are small.
+export class Batch {
+    list: Vec<(String, Params)>
+
+    fn init(self) { }
+    fn add(self, sql: str, p: Params) { self.list.push((String(sql), p)) }
+    fn length(self) -> usize { return self.list.length() }
+}
+
+export class Executor {
+    s: *Session
+
+    /// Runs one statement and returns its rows. `$1`, `$2`, ... in it stand for the parameters: `query("... where id = $1", params(7))`.
+    /// The statement is prepared the first time and reused afterwards.
+    fn query(self, sql: str, p: Params) -> Result<Rows, PgError> { return self.s.query(sql, &p) }
+    fn query(self, sql: str) -> Result<Rows, PgError> { return self.query(sql, Params()) }
+
+    /// Runs one statement; how many rows it changed.
+    fn exec(self, sql: str, p: Params) -> Result<u64, PgError> {
+        local rows := self.s.query(sql, &p)?
+        return Result.Ok(rows.affected)
+    }
+    fn exec(self, sql: str) -> Result<u64, PgError> { return self.exec(sql, Params()) }
+
+    /// Runs a text of statements separated by `;`, such as a migration, in one transaction unless the text has its own.
+    fn script(self, sql: str) -> Result<bool, PgError> { return self.s.command(sql) }
+
+    /// `script` with the result of each statement.
+    fn scriptRows(self, sql: str) -> Result<Vec<Rows>, PgError> { return self.s.script(sql) }
+
+    /// Runs all statements of `b` in order and returns the result of each. Without a transaction around it the batch is one itself:
+    /// after an error none of it has happened.
+    fn batch(self, b: *Batch) -> Result<Vec<Rows>, PgError> { return runBatch(self.s, b) }
+
+    /// Runs a query whose rows are fetched `fetch` at a time, for results that should not be in memory as a whole. The connection
+    /// is taken until the stream has ended or is dropped.
+    fn stream(self, sql: str, p: Params, fetch: u32) -> Result<RowStream, PgError> { return openStream(self.s, sql, &p, fetch) }
+
+    /// Starts `COPY table (columns) FROM STDIN`, the fastest way to load many rows.
+    fn copyIn(self, sql: str) -> Result<CopyIn, PgError> {
+        startCopy(self.s, sql, b'G')?
+        return Result.Ok(CopyIn(self.s))
+    }
+
+    /// Starts `COPY table TO STDOUT` or `COPY (query) TO STDOUT`.
+    fn copyOut(self, sql: str) -> Result<CopyOut, PgError> {
+        startCopy(self.s, sql, b'H')?
+        return Result.Ok(CopyOut(self.s))
+    }
+
+    /// Starts a transaction; inside another one, a savepoint. It is rolled back when it is dropped without `commit`.
+    fn begin(self, options: TxOptions) -> Result<Transaction, PgError> {
+        local s := self.s
+        if s.depth > 0 {
+            s.command(format("SAVEPOINT xl_{}", s.depth).asStr())?
+        } else {
+            local sql := String("BEGIN")
+            if options.isolation == Isolation.ReadCommitted { sql.append(" ISOLATION LEVEL READ COMMITTED") }
+            if options.isolation == Isolation.RepeatableRead { sql.append(" ISOLATION LEVEL REPEATABLE READ") }
+            if options.isolation == Isolation.Serializable { sql.append(" ISOLATION LEVEL SERIALIZABLE") }
+            if options.readOnly { sql.append(" READ ONLY") }
+            if options.deferrable { sql.append(" DEFERRABLE") }
+            s.command(sql.asStr())?
+        }
+        s.depth++
+        return Result.Ok(Transaction(s))
+    }
+    fn begin(self) -> Result<Transaction, PgError> { return self.begin(TxOptions { isolation: Isolation.Default }) }
+
+    /// Sends `payload` to every connection that listens to `channel`; inside a transaction when that commits.
+    fn notify(self, channel: str, payload: str) -> Result<bool, PgError> {
+        local p := Params()
+        p.text(channel)
+        p.text(payload)
+        local sent := self.s.query("select pg_notify($1, $2)", &p)?
+        return Result.Ok(true)
+    }
+
+    /// Whether the connection can still be used.
+    fn isOpen(self) -> bool { return !self.s.broken }
+
+    /// What cancels the statement this connection runs, from another task.
+    fn cancelToken(self) -> CancelToken { return self.s.token() }
+
+    /// A parameter the server reported, such as `server_version` or `TimeZone`.
+    fn parameter(self, name: str) -> Option<String> {
+        local v := self.s.parameters.get(String(name))
+        if v.isNone() { return Option.None }
+        return Option.Some(v.unwrap().clone())
+    }
+
+    /// The notices (`RAISE NOTICE`, warnings) that came since the last call.
+    fn takeNotices(self) -> Vec<PgError> {
+        local list: Vec<PgError> = __builtin_read(&self.s.notices)
+        __builtin_write(&self.s.notices, Vec<PgError>())
+        return list
+    }
+
+    /// The first column of the only or first row: `scalar<i64>("select count(*) from users", params())`. NoRows when there is none.
+    fn scalar<T: FromSql>(self, sql: str, p: Params) -> Result<T, PgError> {
+        local rows := self.s.query(sql, &p)?
+        return scalarOf<T>(&rows)
+    }
+
+    /// Every row as a `T`.
+    fn all<T: FromRow>(self, sql: str, p: Params) -> Result<Vec<T>, PgError> {
+        local rows := self.s.query(sql, &p)?
+        return allOf<T>(&rows)
+    }
+
+    /// The first row as a `T`, None when there is none.
+    fn find<T: FromRow>(self, sql: str, p: Params) -> Result<Option<T>, PgError> {
+        local rows := self.s.query(sql, &p)?
+        return findOf<T>(&rows)
+    }
+
+    /// The first row as a `T`; NoRows when there is none.
+    fn one<T: FromRow>(self, sql: str, p: Params) -> Result<T, PgError> {
+        local rows := self.s.query(sql, &p)?
+        return oneOf<T>(&rows)
+    }
+
+    /// Runs `f(&tx)` in a transaction: committed when it returns Ok, rolled back when it returns an error.
+    ///   db.transaction(|tx: *Transaction| -> Result<bool, PgError> { ... return Result.Ok(true) })
+    fn transaction<F>(self, f: F) -> Result<bool, PgError> {
+        local tx := self.begin()?
+        local r: Result<bool, PgError> = f(&tx)
+        if r.isErr() {
+            tx.rollback()
+            return r
+        }
+        return tx.commit()
+    }
+}
+
+fn noRows() -> PgError { return PgError(ErrorKind.NoRows, "the query returned no rows") }
+
+export fn scalarOf<T: FromSql>(rows: *Rows) -> Result<T, PgError> {
+    if rows.isEmpty() { return Result.Err(noRows()) }
+    local row := rows.get(0)
+    return row.tryAt<T>(0)
+}
+
+export fn oneOf<T: FromRow>(rows: *Rows) -> Result<T, PgError> {
+    if rows.isEmpty() { return Result.Err(noRows()) }
+    local v: T = blank<T>()
+    local row := rows.get(0)
+    local e := v.fromRow(&row)
+    if e.isSome() { return Result.Err(e.unwrap()) }
+    return Result.Ok(v)
+}
+
+export fn findOf<T: FromRow>(rows: *Rows) -> Result<Option<T>, PgError> {
+    if rows.isEmpty() { return Result.Ok(Option.None) }
+    local v := oneOf<T>(rows)?
+    return Result.Ok(Option.Some(v))
+}
+
+export fn allOf<T: FromRow>(rows: *Rows) -> Result<Vec<T>, PgError> {
+    local list := Vec<T>()
+    list.reserve(rows.length())
+    for row in rows {
+        local v: T = blank<T>()
+        local e := v.fromRow(&row)
+        if e.isSome() { return Result.Err(e.unwrap()) }
+        list.push(v)
+    }
+    return Result.Ok(list)
+}
+
+/// A transaction or, inside another one, a savepoint. Use it like a connection, and end it with `commit` or `rollback`.
+export class Transaction : Executor {
+    level: usize
+    open: bool
+
+    fn init(self, s: *Session) {
+        self.s = s
+        self.level = s.depth
+        self.open = true
+    }
+
+    /// Rolls back when neither `commit` nor `rollback` was called.
+    fn drop(self) { if self.open { self.rollback() } }
+
+    /// Makes the changes last. `Aborted` when a statement had failed: PostgreSQL has rolled everything back then.
+    fn commit(self) -> Result<bool, PgError> {
+        if !self.open { return Result.Err(PgError(ErrorKind.Closed, "the transaction has ended")) }
+        if self.level > 1 {
+            local r := self.s.command(format("RELEASE SAVEPOINT xl_{}", self.level - 1).asStr())
+            if r.isErr() {
+                self.rollback()
+                return Result.Err(r.unwrapErr())
+            }
+            self.over()
+            return Result.Ok(true)
+        }
+        local r := self.s.script("COMMIT")
+        if failedWith(&r, ErrorKind.Busy) { return Result.Err(r.unwrapErr()) }
+        self.over()
+        local done := r?
+        if done.isEmpty() || !done.last().tag.equals("COMMIT") {
+            return Result.Err(PgError(ErrorKind.Aborted, "the transaction was rolled back: a statement in it had failed"))
+        }
+        return Result.Ok(true)
+    }
+
+    /// Undoes everything since the start of the transaction or savepoint.
+    fn rollback(self) -> Result<bool, PgError> {
+        if !self.open { return Result.Err(PgError(ErrorKind.Closed, "the transaction has ended")) }
+        local s := self.s
+        if !s.broken && !s.ctx.inFiber() { s.close() }          // nobody can wait for the server any more: it rolls back by itself
+        local sql := self.level > 1 ? format("ROLLBACK TO SAVEPOINT xl_{}; RELEASE SAVEPOINT xl_{}", self.level - 1, self.level - 1) : String("ROLLBACK")
+        local r := s.command(sql.asStr())
+        if failedWith(&r, ErrorKind.Busy) { return Result.Err(r.unwrapErr()) }
+        self.over()
+        r?
+        return Result.Ok(true)
+    }
+
+    fn over(self) {
+        self.open = false
+        self.s.depth = self.level - 1
+    }
+}
+
+// ---- batches ------------------------------------------------------------------------------------------------------------
+
+fn runBatch(s: *Session, b: *Batch) -> Result<Vec<Rows>, PgError> {
+    local all := Vec<Rows>()
+    for item in b.list {
+        if item.1.count > 65535 { return Result.Err(PgError(ErrorKind.Config, "a statement has at most 65535 parameters")) }
+    }
+    s.begin()?
+    local failure: Option<PgError> = Option.None
+    local next: usize = 0
+    // The answers of a window are read before the next one is sent. If everything were sent at once, both sides could end up
+    // writing to a full socket that the other one does not read.
+    while next < b.length() && failure.isNone() {
+        local window := Vec<Pending>()
+        while next < b.length() && (window.isEmpty() || s.ch.out.length() < WINDOW) {
+            local item := b.list.get(next)
+            window.push(s.send(item.0.asStr(), &item.1, 0))
+            next++
+        }
+        putEmpty(&s.ch.out, b'H')
+        failure = s.flush().errOption()
+        for sent in window {
+            if failure.isSome() { break }
+            local rows := Rows(sent.columns.clone())
+            switch s.answer(sent, &rows) {
+                case Result.Ok(o) { all.push(rows) }
+                case Result.Err(e) {
+                    failure = Option.Some(e)
+                    for other in window { if other.fresh { s.forgetUnknown(&other.sql) } }
+                }
+            }
+        }
+    }
+    s.copyRefused = false
+    putEmpty(&s.ch.out, b'S')
+    local r := s.flush()
+    if r.isErr() && failure.isNone() { failure = r.errOption() }
+    failure = s.drain(failure)
+    if failure.isSome() { return Result.Err(failure.unwrap()) }
+    return Result.Ok(all)
+}
+
+// ---- streams ------------------------------------------------------------------------------------------------------------
+
+/// Rows that are fetched as they are asked for. A `Row` lives until the next call of `next`.
+export class RowStream {
+    s: *Session
+    rows: Rows                  // the ones fetched last
+    sent: Pending
+    at: usize
+    fetch: u32
+    more: bool                  // the server has not finished the statement
+    open: bool                  // the connection is ours
+
+    fn init(self, s: *Session, sent: Pending, fetch: u32) {
+        self.s = s
+        self.rows = Rows(sent.columns.clone())
+        self.sent = sent
+        self.fetch = fetch
+        self.more = true
+        self.open = true
+    }
+
+    fn drop(self) { self.close() }
+
+    /// The next row, None after the last one.
+    fn next(self) -> Result<Option<Row>, PgError> {
+        while self.at >= self.rows.length() {
+            if !self.more { return Result.Ok(Option.None) }
+            putExecute(&self.s.ch.out, self.fetch)
+            self.receive()?
+        }
+        self.at++
+        return Result.Ok(Option.Some(self.rows.get(self.at - 1)))
+    }
+
+    /// Reads the answer to one Execute, which is in `out`.
+    fn receive(self) -> Result<bool, PgError> {
+        self.rows.reset()
+        self.at = 0
+        putEmpty(&self.s.ch.out, b'H')
+        local f := self.s.flush()
+        if f.isErr() { return Result.Err(self.finish(f.errOption()).unwrap()) }
+        switch self.s.answer(&self.sent, &self.rows) {
+            case Result.Ok(o) {
+                if o == Outcome.Suspended { return Result.Ok(true) }
+                local e := self.finish(Option.None)
+                if e.isSome() { return Result.Err(e.unwrap()) }
+                return Result.Ok(true)
+            }
+            case Result.Err(e) { return Result.Err(self.finish(Option.Some(e)).unwrap()) }
+        }
+    }
+
+    /// Gives the connection back.
+    fn finish(self, e: Option<PgError>) -> Option<PgError> {
+        self.more = false
+        self.open = false
+        self.s.copyRefused = false
+        putEmpty(&self.s.ch.out, b'S')
+        local failure := e
+        local r := self.s.flush()
+        if r.isErr() && failure.isNone() { failure = r.errOption() }
+        return self.s.drain(failure)
+    }
+
+    /// Ends the query early. Dropping the stream does it too.
+    fn close(self) {
+        if !self.open { return }
+        if !self.s.ctx.inFiber() { self.s.close() }
+        self.finish(Option.None)
+    }
+}
+
+fn openStream(s: *Session, sql: str, p: *Params, fetch: u32) -> Result<RowStream, PgError> {
+    if p.count > 65535 { return Result.Err(PgError(ErrorKind.Config, "a statement has at most 65535 parameters")) }
+    s.begin()?
+    while true {
+        local before := s.status
+        local r := RowStream(s, s.send(sql, p, fetch), fetch)
+        local got := r.receive()
+        if got.isOk() { return Result.Ok(r) }
+        local e := got.unwrapErr()
+        if !s.outdated(&r.sent, &e, before) { return Result.Err(e) }
+        s.begin()?
+    }
+    return Result.Err(noRows())
+}
+
+// ---- COPY ---------------------------------------------------------------------------------------------------------------
+
+/// Sends the COPY statement and waits for the server to be ready for it: `expected` is `G` for data to it, `H` for data from it.
+fn startCopy(s: *Session, sql: str, expected: u8) -> Result<bool, PgError> {
+    s.begin()?
+    putQuery(&s.ch.out, sql)
+    local r := s.flush()
+    if r.isErr() {
+        s.end()
+        return Result.Err(r.unwrapErr())
+    }
+    switch s.next() {
+        case Result.Ok(kind) {
+            if kind == expected { return Result.Ok(true) }
+            if kind == b'E' { return Result.Err(s.drain(Option.Some(s.serverError())).unwrap()) }
+            if kind == b'G' {
+                putCopyFail(&s.ch.out, "use copyIn for COPY FROM STDIN")
+                s.flush()
+            }
+            local wrong := PgError(ErrorKind.Config, expected == b'G' ? "not a COPY ... FROM STDIN statement" : "not a COPY ... TO STDOUT statement")
+            if kind == b'Z' {
+                s.end()
+                return Result.Err(wrong)
+            }
+            return Result.Err(s.drain(Option.Some(wrong)).unwrap())
+        }
+        case Result.Err(e) {
+            s.end()
+            return Result.Err(e)
+        }
+    }
+}
+
+/// Data on its way into a table. `finish` makes it last; dropped before that, nothing was copied.
+export class CopyIn {
+    s: *Session
+    open: bool
+
+    fn init(self, s: *Session) {
+        self.s = s
+        self.open = true
+    }
+
+    fn drop(self) {
+        if !self.open { return }
+        self.open = false
+        if !self.s.ctx.inFiber() { self.s.close() }
+        putCopyFail(&self.s.ch.out, "the copy was given up")
+        self.s.flush()
+        self.s.drain(Option.None)
+    }
+
+    /// Sends data in the format of the COPY statement; it may be cut anywhere.
+    fn write(self, data: *String) -> Result<bool, PgError> {
+        if !self.open { return Result.Err(PgError(ErrorKind.Closed, "the copy has ended")) }
+        putCopyData(&self.s.ch.out, data.asStr())
+        if self.s.ch.out.length() < COPY_CHUNK { return Result.Ok(true) }
+        return self.s.flush()
+    }
+
+    /// Sends one row, for a COPY in the default text format: `row(params(1, "ada", &note))`.
+    fn row(self, p: Params) -> Result<bool, PgError> {
+        local line := String()
+        local at: usize = 0
+        for i in 0..p.count {
+            if i > 0 { line.push(b'\t') }
+            local len := readBe(&p.values, at, 4).unwrap() as u32
+            at += 4
+            if len == 0xffffffff {
+                line.append("\\N")
+                continue
+            }
+            local v := p.values.asStr()[at..at + len as usize]
+            at += len as usize
+            if p.formats.at(i * 2 + 1) == 1 {                   // bytea; its backslash is escaped like any other
+                line.append("\\\\x")
+                hexInto(&line, v)
+                continue
+            }
+            for k in 0..v.len {
+                local c := v[k]
+                if c == b'\\' { line.append("\\\\") }
+                else if c == b'\n' { line.append("\\n") }
+                else if c == b'\r' { line.append("\\r") }
+                else if c == b'\t' { line.append("\\t") }
+                else { line.push(c) }
+            }
+        }
+        line.push(b'\n')
+        return self.write(&line)
+    }
+
+    /// Ends the data; how many rows were copied.
+    fn finish(self) -> Result<u64, PgError> {
+        if !self.open { return Result.Err(PgError(ErrorKind.Closed, "the copy has ended")) }
+        self.open = false
+        putEmpty(&self.s.ch.out, b'c')
+        local rows: u64 = 0
+        local failure := self.s.flush().errOption()
+        if failure.isNone() {
+            switch self.s.next() {
+                case Result.Ok(kind) {
+                    if kind == b'C' { rows = self.s.tagCount() }
+                    else if kind == b'E' { failure = Option.Some(self.s.serverError()) }
+                    else { failure = Option.Some(self.s.unexpected()) }
+                }
+                case Result.Err(e) { failure = Option.Some(e) }
+            }
+        }
+        failure = self.s.drain(failure)
+        if failure.isSome() { return Result.Err(failure.unwrap()) }
+        return Result.Ok(rows)
+    }
+}
+
+/// Data on its way out of a table.
+export class CopyOut {
+    s: *Session
+    open: bool
+
+    fn init(self, s: *Session) {
+        self.s = s
+        self.open = true
+    }
+
+    /// What was not read is thrown away; for a big table that takes a while, and `cancelToken` helps.
+    fn drop(self) {
+        if !self.open { return }
+        self.open = false
+        if !self.s.ctx.inFiber() { self.s.close() }
+        self.s.drain(Option.None)
+    }
+
+    /// Appends the next piece to `out`: one row, in the format of the COPY statement. False at the end.
+    fn read(self, out: *String) -> Result<bool, PgError> {
+        while self.open {
+            switch self.s.next() {
+                case Result.Ok(kind) {
+                    if kind == b'd' {
+                        out.append(&self.s.m.body)
+                        return Result.Ok(true)
+                    }
+                    if kind == b'c' { continue }
+                    self.open = false
+                    local failure: Option<PgError> = Option.None
+                    if kind == b'E' { failure = Option.Some(self.s.serverError()) }
+                    else if kind != b'C' { failure = Option.Some(self.s.unexpected()) }
+                    failure = self.s.drain(failure)
+                    if failure.isSome() { return Result.Err(failure.unwrap()) }
+                }
+                case Result.Err(e) {
+                    self.open = false
+                    self.s.end()
+                    return Result.Err(e)
+                }
+            }
+        }
+        return Result.Ok(false)
+    }
+
+    /// Appends everything that is left to `out`.
+    fn readAll(self, out: *String) -> Result<bool, PgError> {
+        while self.read(out)? { }
+        return Result.Ok(true)
+    }
+}

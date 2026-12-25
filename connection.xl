@@ -1,0 +1,75 @@
+// Connection: one connection of its own, for LISTEN, for tools and for tests. A server with many requests uses a Pool.
+from "std" import String, Option, Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "error" import PgError, ErrorKind, failedWith
+from "config" import Config, parseUrl
+from "session" import Session, Notification, openSession
+from "executor" import Executor
+
+export class Connection : Executor {
+    fn init(self, s: *Session) { self.s = s }
+
+    /// Closes the connection.
+    fn drop(self) { delete self.s }
+
+    /// Ends the connection; everything it is asked afterwards fails with `Closed`.
+    fn close(self) { self.s.close() }
+
+    /// Receives what NOTIFY sends to `channel` from now on.
+    fn listen(self, channel: str) -> Result<bool, PgError> {
+        self.s.command(quoted("LISTEN ", channel).asStr())?
+        self.s.listening = true
+        return Result.Ok(true)
+    }
+
+    fn unlisten(self, channel: str) -> Result<bool, PgError> {
+        self.s.command(quoted("UNLISTEN ", channel).asStr())?
+        return Result.Ok(true)
+    }
+
+    /// The next notification, waiting up to `ms` milliseconds for it (-1: as long as it takes). None when the time is over.
+    fn notification(self, ms: i64) -> Result<Option<Notification>, PgError> {
+        local s := self.s
+        if s.notifications.isEmpty() {
+            s.begin()?
+            local r: Result<bool, PgError> = Result.Ok(true)
+            local forever: i64 = 0x7fffffffffff
+            s.ctx.timeout(ms < 0 ? forever : ms, || { r = s.listenOn() })
+            s.end()
+            if s.notifications.isEmpty() {
+                if failedWith(&r, ErrorKind.TimedOut) { return Result.Ok(Option.None) }
+                return Result.Err(r.unwrapErr())
+            }
+        }
+        return Result.Ok(Option.Some(s.notifications.remove(0)))
+    }
+}
+
+/// `sql` followed by `name` as a quoted identifier.
+fn quoted(sql: str, name: str) -> String {
+    local out := String(sql)
+    out.append(quoteIdentifier(name))
+    return out
+}
+
+/// `name` as an identifier in SQL text, for the places where no parameter can stand: a table or column name.
+export fn quoteIdentifier(name: str) -> String {
+    local out := String("\"")
+    for i in 0..name.len {
+        if name[i] == b'"' { out.push(b'"') }
+        out.push(name[i])
+    }
+    out.push(b'"')
+    return out
+}
+
+/// Connects and logs in. `url` is described at `parseUrl`. The connection belongs to `ctx` and is used on its fibers only.
+export fn openConnection(ctx: *FiberContext, url: str) -> Result<Connection, PgError> {
+    local config := parseUrl(url)?
+    return openConnection(ctx, &config)
+}
+
+export fn openConnection(ctx: *FiberContext, config: *Config) -> Result<Connection, PgError> {
+    local s := openSession(ctx, config)?
+    return Result.Ok(Connection(s))
+}

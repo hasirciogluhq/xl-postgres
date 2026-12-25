@@ -1,0 +1,55 @@
+// @fromRow: writes `impl FromRow` for a struct or a class, so that `db.all<User>(...)` can make it from the rows of a query.
+//
+//   @fromRow
+//   class User {
+//       id: i64
+//       email: String
+//       @rename("created_at") createdAt: Timestamp
+//       @skip cached: bool
+//   }
+//
+// Each field takes the column of its own name, or the one `@rename` gives; `@skip` leaves it alone. The query may have more columns.
+from "std/meta" import Decl, parseDecl, Source
+
+@attribute export fn fromRow(decl: str) -> str {
+    local d := parseDecl(decl)
+    local src := Source()
+    if !(d.kind.equals("class") || d.kind.equals("struct")) { return src.finish() }
+    src.put("from \"github.com/hasirciogluhq/xl-postgres/executor\" import FromRow as pgFromRow")
+    src.putString(&d.name)
+    src.put("\nfrom \"github.com/hasirciogluhq/xl-postgres/rows\" import Row as pgRow")
+    src.putString(&d.name)
+    src.put("\nfrom \"github.com/hasirciogluhq/xl-postgres/error\" import PgError as pgError")
+    src.putString(&d.name)
+    src.put("\nfrom \"std/collections/option\" import Option as pgOption")
+    src.putString(&d.name)
+    src.put("\nimpl")
+    src.putString(&d.genericParams())
+    src.put(" pgFromRow")
+    src.putString(&d.name)
+    src.put(" for ")
+    src.putString(&d.typeName())
+    src.put(" {\n    fn fromRow(self, row: *pgRow")
+    src.putString(&d.name)
+    src.put(") -> pgOption")
+    src.putString(&d.name)
+    src.put("<pgError")
+    src.putString(&d.name)
+    src.put("> {\n        local e: pgOption")
+    src.putString(&d.name)
+    src.put("<pgError")
+    src.putString(&d.name)
+    src.put("> = pgOption")
+    src.putString(&d.name)
+    src.put(".None\n")
+    for f in d.fields {
+        if f.has("skip") { continue }
+        src.put("        if e.isNone() { e = row.fill(&self.")
+        src.putString(&f.name)
+        src.put(", ")
+        src.quoted(&f.attrArg("rename", &f.name))
+        src.put(") }\n")
+    }
+    src.put("        return e\n    }\n}\n")
+    return src.finish()
+}
