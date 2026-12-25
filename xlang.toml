@@ -1,6 +1,7 @@
 [package]
 name = "xl-postgres"
 description = "Asynchronous PostgreSQL driver for xlang with a connection pool, on the fibers of xl-fiber"
+root = "src"
 
 [dependencies]
-"github.com/hasirciogluhq/xl-fiber" = "v0.2.0"
+"github.com/hasirciogluhq/xl-fiber" = "v0.2.1"

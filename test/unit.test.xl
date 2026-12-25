@@ -1,11 +1,11 @@
 // What needs no server: the URL, the messages, the logins and the conversion of values.
 from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expectTrue, expectFalse, String, Vec, Option, Result
 from "std/encoding/endian" import putBe, readBe
-from "../index" import version, parseUrl, Config, SslMode, PgError, ErrorKind, Params, params, quoteIdentifier
-from "../index" import Raw, FromSql, Timestamp, Date, TimeOfDay, Uuid, Bytes, date, timestamp, parseTimestamp, parseDate, parseUuid
-from "../values" import decode
-from "../wire" import Message, beginMessage, endMessage, putText, putStartup, readColumns, readError, tagRows
-from "../scram" import Scram, md5Password
+from "../src/index" import version, parseUrl, Config, SslMode, PgError, ErrorKind, Params, params, quoteIdentifier
+from "../src/index" import Raw, FromSql, Timestamp, Date, TimeOfDay, Uuid, Bytes, date, timestamp, parseTimestamp, parseDate, parseUuid
+from "../src/values" import decode
+from "../src/wire" import Message, beginMessage, endMessage, putText, putStartup, readColumns, readError, tagRows
+from "../src/scram" import Scram, md5Password
 
 fn versionString(t: *T) {
     expectEqStr(t, version(), "0.1.0") // x-release-please-version
