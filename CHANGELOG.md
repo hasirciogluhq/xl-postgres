@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/hasirciogluhq/xl-postgres/compare/v0.1.0...v0.1.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* keep the sources in src/ ([#3](https://github.com/hasirciogluhq/xl-postgres/issues/3)) ([4c02f86](https://github.com/hasirciogluhq/xl-postgres/commit/4c02f86860f05565d85ae77942538dea37c7c2c8))
+
 ## 0.1.0 (2026-12-25)
 
 
