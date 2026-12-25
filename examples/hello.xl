@@ -1,0 +1,28 @@
+// One connection, one query with a parameter: `DATABASE_URL=postgres://user:password@localhost/db xl run examples/hello.xl`.
+from "std" import println, String, Result
+from "std/os/env" import get as environment
+from "github.com/hasirciogluhq/xl-fiber" import FiberContext
+from "github.com/hasirciogluhq/xl-postgres" import openConnection, params, PgError
+
+fn hello(ctx: *FiberContext, url: *String) -> Result<bool, PgError> {
+    local db := openConnection(ctx, url.asStr())?
+    local rows := db.query("select g as n, g * g as square from generate_series(1, $1) g", params(3))?
+    for row in rows { println("{} squared is {}", row.get<i32>("n"), row.get<i32>("square")) }
+    println("{}", db.scalar<String>("select version()", params())?)
+    return Result.Ok(true)
+}
+
+@entry fn main() -> i32 {
+    local url := environment(&String("DATABASE_URL")).unwrapOr(String("postgres://postgres@localhost/postgres"))
+    local ctx := FiberContext()
+    local failed := false
+    ctx.spawn(|| {
+        local r := hello(&ctx, &url)
+        if r.isErr() {
+            println("{}", r.unwrapErr().text())
+            failed = true
+        }
+    })
+    ctx.run()
+    return failed ? 1 : 0
+}

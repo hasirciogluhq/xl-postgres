@@ -1,0 +1,77 @@
+// The main pieces in one program: `DATABASE_URL=postgres://user:password@localhost/db xl run examples/tour.xl`.
+// It makes a table `tour_users` and drops it again.
+from "std" import println, String, Option, Result
+from "std/os/env" import get as environment
+from "github.com/hasirciogluhq/xl-fiber" import FiberContext
+from "github.com/hasirciogluhq/xl-postgres" import openPool, openConnection, params, fromRow, Pool, Batch, Transaction, PgError
+
+@fromRow
+class User {
+    id: i64
+    name: String
+    @rename("invited_by") invitedBy: Option<i64>
+}
+
+fn tour(ctx: *FiberContext, url: *String) -> Result<bool, PgError> {
+    local db := openPool(ctx, url.asStr())?
+    db.script("drop table if exists tour_users; create table tour_users (id bigserial primary key, name text unique not null, invited_by bigint)")?
+
+    // rows as objects
+    local ada := db.one<User>("insert into tour_users (name) values ($1) returning *", params("ada"))?
+    local none := db.find<User>("select * from tour_users where name = $1", params("nobody"))?
+    println("{} has the id {}, nobody is {}", &ada.name, ada.id, none.isNone() ? "missing" : "there")
+
+    // errors have the code of the server and names for the common ones
+    local twice := db.exec("insert into tour_users (name) values ('ada')")
+    if twice.isErr() {
+        local e := twice.unwrapErr()
+        println("unique violation: {} ({}, constraint {})", e.isUniqueViolation(), &e.code, &e.constraint)
+    }
+
+    // a transaction: all of it or nothing
+    local id := ada.id
+    db.transaction(|tx: *Transaction| -> Result<bool, PgError> {
+        tx.exec("insert into tour_users (name, invited_by) values ($1, $2)", params("bob", id))?
+        tx.exec("insert into tour_users (name, invited_by) values ($1, $2)", params("eve", id))?
+        return Result.Ok(true)
+    })?
+
+    // many statements in one round trip
+    local batch := Batch()
+    for i in 0..100 { batch.add("insert into tour_users (name) values ($1)", params(i)) }
+    println("the batch ran {} statements", db.batch(&batch)?.length())
+
+    // many tasks share the few connections of the pool
+    local shared := &db
+    local before := ctx.pending()
+    for i in 0..20 {
+        ctx.spawn(move || { shared.exec("update tour_users set name = name || '!' where id = $1", params(i)) })
+    }
+    while ctx.pending() > before { ctx.sleepFor(1) }
+    println("{} connections were enough", db.stats().open)
+
+    // one connection of its own waits for notifications
+    local ear := openConnection(ctx, url.asStr())?
+    ear.listen("tour")?
+    db.notify("tour", "done")?
+    local heard := ear.notification(1000)?
+    if heard.isSome() { println("heard: {}", &heard.unwrap().payload) }
+
+    db.script("drop table tour_users")?
+    return Result.Ok(true)
+}
+
+@entry fn main() -> i32 {
+    local url := environment(&String("DATABASE_URL")).unwrapOr(String("postgres://postgres@localhost/postgres"))
+    local ctx := FiberContext()
+    local failed := false
+    ctx.spawn(|| {
+        local r := tour(&ctx, &url)
+        if r.isErr() {
+            println("{}", r.unwrapErr().text())
+            failed = true
+        }
+    })
+    ctx.run()
+    return failed ? 1 : 0
+}
