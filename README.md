@@ -14,7 +14,7 @@ A query waits like any other call, and only its fiber waits: there is no `async`
 xl pkg install github.com/hasirciogluhq/xl-postgres
 ```
 
-It needs an xl-std newer than v1.8.0.
+It needs xl-std v1.9.0 or newer.
 
 ## Example
 
