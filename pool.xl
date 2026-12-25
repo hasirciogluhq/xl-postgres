@@ -1,0 +1,215 @@
+// Pool: connections that are kept open and lent to one task at a time.
+from "std" import String, Vec, Option, Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-fiber/sync" import Semaphore
+from "error" import PgError, ErrorKind
+from "config" import Config, parseUrl
+from "params" import Params
+from "values" import FromSql
+from "rows" import Rows
+from "session" import Session, openSession
+from "executor" import Executor, Transaction, TxOptions, Isolation, Batch, FromRow, scalarOf, allOf, findOf, oneOf
+
+/// Limits of a pool; times are in milliseconds, 0 means without a limit.
+export struct PoolOptions {
+    maxSize: usize              // connections open at once
+    acquireTimeout: i64         // how long a task waits for one, connecting included
+    idleTimeout: i64            // an unused connection is closed after this time
+    maxLifetime: i64            // a connection is not used again after this time
+    checkAfter: i64             // one that was idle for longer is tested before it is lent
+}
+
+/// 10 connections, 30 s to get one, closed after 10 minutes without use and 30 minutes in all, tested after 1 s of rest.
+export fn poolOptions() -> PoolOptions {
+    return PoolOptions { maxSize: 10, acquireTimeout: 30000, idleTimeout: 600000, maxLifetime: 1800000, checkAfter: 1000 }
+}
+
+/// How a pool is doing.
+export struct PoolStats { open: usize, idle: usize, waiting: usize }
+
+/// A pool for the fibers of one FiberContext; with a multi-core Runtime each context has its own. Connections are opened when they are
+/// needed. The pool must outlive what it has lent.
+///
+/// `query`, `exec` and their kin borrow a connection for one statement; `transaction` and `acquire` for longer.
+export class Pool {
+    ctx: *FiberContext
+    config: Config
+    options: PoolOptions
+    permits: Semaphore          // one for each connection that may be lent
+    idle: Vec<*Session>         // the one used last is at the end
+    lent: usize
+    waiting: usize
+    closed: bool
+
+    fn init(self, ctx: *FiberContext, config: *Config, options: PoolOptions) {
+        self.ctx = ctx
+        self.config = config.clone()
+        self.options = options
+        if self.options.maxSize == 0 { self.options.maxSize = 1 }
+        self.permits = Semaphore(ctx, self.options.maxSize)
+    }
+
+    fn drop(self) { self.close() }
+
+    /// Closes the idle connections now and each lent one when it comes back. Nothing can be borrowed any more.
+    fn close(self) {
+        self.closed = true
+        while !self.idle.isEmpty() { delete self.idle.pop() }
+    }
+
+    fn stats(self) -> PoolStats {
+        return PoolStats { open: self.idle.length() + self.lent, idle: self.idle.length(), waiting: self.waiting }
+    }
+
+    /// Borrows a connection; it goes back when the result is dropped.
+    fn acquire(self) -> Result<PooledConnection, PgError> {
+        local r: Result<*Session, PgError> = Result.Err(PgError(ErrorKind.TimedOut, "no connection of the pool became free in time"))
+        local work := || { r = self.take() }
+        if self.options.acquireTimeout > 0 { self.ctx.timeout(self.options.acquireTimeout, work) } else { work() }
+        return Result.Ok(PooledConnection(self, r?))
+    }
+
+    fn take(self) -> Result<*Session, PgError> {
+        if self.closed { return Result.Err(PgError(ErrorKind.Closed, "the pool is closed")) }
+        self.waiting++
+        local got := self.permits.acquire()
+        self.waiting--
+        if !got {
+            if self.ctx.cancelled() { return Result.Err(PgError(ErrorKind.Cancelled, "waiting for a connection: the task was cancelled")) }
+            return Result.Err(PgError(ErrorKind.TimedOut, "no connection of the pool became free in time"))
+        }
+        self.lent++
+        local r := self.ready()
+        if r.isErr() {
+            self.lent--
+            self.permits.release()
+        }
+        return r
+    }
+
+    /// An idle connection that works, or a new one.
+    fn ready(self) -> Result<*Session, PgError> {
+        self.reap()
+        while !self.closed && !self.idle.isEmpty() {
+            local s := self.idle.pop()
+            if nowMs() - s.usedAt <= self.options.checkAfter || s.script("").isOk() { return Result.Ok(s) }
+            delete s
+        }
+        if self.closed { return Result.Err(PgError(ErrorKind.Closed, "the pool is closed")) }
+        return openSession(self.ctx, &self.config)
+    }
+
+    /// Closes the idle connections whose time is over.
+    fn reap(self) {
+        local now := nowMs()
+        local i: usize = 0
+        while i < self.idle.length() {
+            local s := *self.idle.get(i)
+            if self.expired(s, now) || (self.options.idleTimeout > 0 && now - s.usedAt > self.options.idleTimeout) {
+                self.idle.remove(i)
+                delete s
+                i = 0                       // closing may have let another task in
+                continue
+            }
+            i++
+        }
+    }
+
+    fn expired(self, s: *Session, now: i64) -> bool {
+        return self.options.maxLifetime > 0 && now - s.openedAt > self.options.maxLifetime
+    }
+
+    /// Takes a lent connection back, without a transaction or LISTEN left over from its last user.
+    fn give(self, s: *Session) {
+        local usable := !s.broken && !s.busy && !self.closed && !self.expired(s, nowMs()) && self.ctx.inFiber()
+        if usable && s.status != b'I' { usable = s.script("ROLLBACK").isOk() }
+        if usable && s.listening { usable = s.script("UNLISTEN *").isOk() }
+        s.depth = 0
+        s.listening = false
+        s.notices.clear()
+        s.notifications.clear()
+        if usable && !self.closed { self.idle.push(s) } else { delete s }
+        self.lent--
+        self.permits.release()
+    }
+
+    // ---- one statement on a borrowed connection; see Executor -----------------------------------------------------------
+
+    fn query(self, sql: str, p: Params) -> Result<Rows, PgError> {
+        local c := self.acquire()?
+        return c.s.query(sql, &p)
+    }
+    fn query(self, sql: str) -> Result<Rows, PgError> { return self.query(sql, Params()) }
+
+    fn exec(self, sql: str, p: Params) -> Result<u64, PgError> {
+        local rows := self.query(sql, p)?
+        return Result.Ok(rows.affected)
+    }
+    fn exec(self, sql: str) -> Result<u64, PgError> { return self.exec(sql, Params()) }
+
+    fn script(self, sql: str) -> Result<bool, PgError> {
+        local c := self.acquire()?
+        return c.script(sql)
+    }
+
+    fn scriptRows(self, sql: str) -> Result<Vec<Rows>, PgError> {
+        local c := self.acquire()?
+        return c.scriptRows(sql)
+    }
+
+    fn batch(self, b: *Batch) -> Result<Vec<Rows>, PgError> {
+        local c := self.acquire()?
+        return c.batch(b)
+    }
+
+    fn notify(self, channel: str, payload: str) -> Result<bool, PgError> {
+        local c := self.acquire()?
+        return c.notify(channel, payload)
+    }
+
+    fn scalar<T: FromSql>(self, sql: str, p: Params) -> Result<T, PgError> {
+        local rows := self.query(sql, p)?
+        return scalarOf<T>(&rows)
+    }
+
+    fn all<T: FromRow>(self, sql: str, p: Params) -> Result<Vec<T>, PgError> {
+        local rows := self.query(sql, p)?
+        return allOf<T>(&rows)
+    }
+
+    fn find<T: FromRow>(self, sql: str, p: Params) -> Result<Option<T>, PgError> {
+        local rows := self.query(sql, p)?
+        return findOf<T>(&rows)
+    }
+
+    fn one<T: FromRow>(self, sql: str, p: Params) -> Result<T, PgError> {
+        local rows := self.query(sql, p)?
+        return oneOf<T>(&rows)
+    }
+
+    /// Runs `f(&tx)` in a transaction on a borrowed connection: committed when it returns Ok, rolled back when it returns an error.
+    fn transaction<F>(self, f: F) -> Result<bool, PgError> {
+        local c := self.acquire()?
+        return c.transaction(f)
+    }
+}
+
+/// A borrowed connection. It goes back to the pool when it is dropped, with an open transaction rolled back.
+export class PooledConnection : Executor {
+    pool: *Pool
+
+    fn init(self, pool: *Pool, s: *Session) {
+        self.pool = pool
+        self.s = s
+    }
+
+    fn drop(self) { self.pool.give(self.s) }
+}
+
+/// A pool for the server at `url` (see `parseUrl`). Nothing is connected yet: a server that is down shows at the first use.
+export fn openPool(ctx: *FiberContext, url: str) -> Result<Pool, PgError> { return openPool(ctx, url, poolOptions()) }
+
+export fn openPool(ctx: *FiberContext, url: str, options: PoolOptions) -> Result<Pool, PgError> {
+    local config := parseUrl(url)?
+    return Result.Ok(Pool(ctx, &config, options))
+}
