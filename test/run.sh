@@ -30,8 +30,8 @@ export DATABASE_URL="postgres://trusted@localhost:$XLPG_PORT/test?sslmode=disabl
 pass=0; fail=0
 build() {  # source output flags...
   local src=$1 out=$2; shift 2
-  "$xlc" "$src" -M "std=$std" --import std -M "github.com/hasirciogluhq/xl-postgres=$root" \
-    -M "github.com/hasirciogluhq/xl-fiber=$fiber" -M "github.com/hasirciogluhq/xl-color=$color" \
+  "$xlc" "$src" -M "std=$std" --import std -M "github.com/hasirciogluhq/xl-postgres=$root/src" \
+    -M "github.com/hasirciogluhq/xl-fiber=$fiber/src" -M "github.com/hasirciogluhq/xl-color=$color" \
     -DfeatureDefaultAllocator=true "$@" -o "$out" >"$work/log" 2>&1
 }
 report() {  # name ok

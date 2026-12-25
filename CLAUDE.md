@@ -15,7 +15,7 @@ An asynchronous PostgreSQL driver with a connection pool for xlang, on xl-fiber.
 
 ## Layout
 
-| File | |
+| File in `src/` | |
 |---|---|
 | `wire.xl` | The messages of the protocol, both directions |
 | `scram.xl` | SCRAM-SHA-256 and the MD5 login |

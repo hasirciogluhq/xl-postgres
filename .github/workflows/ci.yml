@@ -97,9 +97,9 @@ jobs:
         run: .deps/xl-std/.github/scripts/install-xlc.sh
       - name: xlc --check
         run: |
-          for f in index.xl test/*.test.xl examples/*.xl; do
+          for f in src/index.xl test/*.test.xl examples/*.xl; do
             echo "$f"
             xlc "$f" --check --target ${{ matrix.target }} -M std=.deps/xl-std/src --import std \
-              -M github.com/hasirciogluhq/xl-postgres=. -M github.com/hasirciogluhq/xl-fiber=.deps/xl-fiber \
+              -M github.com/hasirciogluhq/xl-postgres=src -M github.com/hasirciogluhq/xl-fiber=.deps/xl-fiber/src \
               -M github.com/hasirciogluhq/xl-color=.deps/xl-color -DfeatureDefaultAllocator=true
           done
