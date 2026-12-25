@@ -1,0 +1,634 @@
+// The driver against a real PostgreSQL server, the one `test/server.sh` starts: XLPG_PORT is its port, XLPG_CA its CA certificate.
+from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expectTrue, expectFalse, String, Vec, Option, Result
+from "std" import println, format, trustSetBundlePem, panic
+from "std/os/env" import get as environment
+from "std/io" import fsReadAllString
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "github.com/hasirciogluhq/xl-postgres" import openConnection, openPool, poolOptions, Connection, Pool, Executor, Transaction, params
+from "github.com/hasirciogluhq/xl-postgres" import PgError, ErrorKind, Row, Rows, Batch, TxOptions, Isolation, Bytes, Timestamp, Date
+from "github.com/hasirciogluhq/xl-postgres" import TimeOfDay, Uuid, timestamp, date, parseUuid, fromRow, Params, OID_INT4
+
+global ctx: *FiberContext
+global port: *String
+
+fn url(user: str, rest: str) -> String {
+    return format("postgres://{}:p%C3%A4ssword%20%251@localhost:{}/test{}", user, port, rest)
+}
+
+/// The value of `r`; an error ends the test program, with its text.
+fn ok<V>(r: Result<V, PgError>) -> V {
+    switch r {
+        case Result.Ok(v) { return v }
+        case Result.Err(e) {
+            println("{}", &e.text())
+            panic("an unexpected error")
+        }
+    }
+}
+
+fn open(rest: str) -> Connection { return ok(openConnection(ctx, url("trusted", rest).asStr())) }
+fn open() -> Connection { return open("?sslmode=disable") }
+
+/// Expects `r` to be an error, and gives it.
+fn wrong<V>(t: *T, r: Result<V, PgError>) -> PgError {
+    expectTrue(t, r.isErr())
+    if r.isOk() { return PgError(ErrorKind.Config, "no error") }
+    return r.unwrapErr()
+}
+
+// ---- logging in ---------------------------------------------------------------------------------------------------------
+
+fn logins(t: *T) {
+    for user in ["scram", "md5", "plain", "stock", "trusted"] {
+        local c := ok(openConnection(ctx, url(*user, "?sslmode=disable&application_name=t%201").asStr()))
+        local row := ok(c.query("select current_user, current_setting('application_name')"))
+        expectEqStr(t, row.get(0).at<String>(0).asStr(), *user)
+        expectEqStr(t, row.get(0).at<String>(1).asStr(), "t 1")
+    }
+    local c := open()
+    expectTrue(t, c.parameter("server_version").isSome())
+    expectTrue(t, c.parameter("nothing").isNone())
+}
+
+fn loginsRefused(t: *T) {
+    for user in ["scram", "md5", "plain", "stock"] {
+        local e := wrong(t, openConnection(ctx, format("postgres://{}:wrong@localhost:{}/test?sslmode=disable", *user, port).asStr()))
+        expectTrue(t, e.is("28P01"))
+    }
+    local none := wrong(t, openConnection(ctx, format("postgres://scram@localhost:{}/test?sslmode=disable", port).asStr()))
+    expectTrue(t, none.kind == ErrorKind.Auth)
+    expectTrue(t, wrong(t, openConnection(ctx, url("trusted", "x?sslmode=disable").asStr())).is("3D000"))
+    expectTrue(t, wrong(t, openConnection(ctx, "postgres://localhost:1/x")).kind == ErrorKind.Io)
+}
+
+fn tls(t: *T) {
+    // without the CA in the trust store nothing verifies: `require` fails, `prefer` goes on in plain text
+    local query := "select ssl from pg_stat_ssl where pid = pg_backend_pid()"
+    expectTrue(t, wrong(t, openConnection(ctx, url("scram", "?sslmode=require").asStr())).kind == ErrorKind.Tls)
+    local plain := ok(openConnection(ctx, url("scram", "").asStr()))
+    expectFalse(t, ok(plain.scalar<bool>(query, params())))
+
+    local path := environment(&String("XLPG_CA")).unwrap()
+    local ca := fsReadAllString(path.cstr())
+    trustSetBundlePem(ca.cstr(), ca.length())
+    for mode in ["", "?sslmode=require"] {
+        local c := ok(openConnection(ctx, url("tlsonly", *mode).asStr()))
+        expectTrue(t, ok(c.scalar<bool>(query, params())))
+        // more than one record in both directions
+        local big := String("0123456789").repeat(20000)
+        expectEq(t, ok(c.scalar<i32>("select length($1)", params(&big))) as i64, 200000)
+        local back := ok(c.scalar<String>("select repeat('0123456789', 20000)", params()))
+        expectTrue(t, back.equals(&big))
+        expectTrue(t, ok(c.notification(20)).isNone())
+        expectEq(t, ok(c.scalar<i32>("select 5", params())) as i64, 5)
+    }
+    // a name the certificate is not for
+    local e := wrong(t, openConnection(ctx, format("postgres://trusted@127.0.0.1:{}/test?sslmode=require", port).asStr()))
+    expectTrue(t, e.kind == ErrorKind.Tls)
+}
+
+// ---- queries ------------------------------------------------------------------------------------------------------------
+
+fn queries(t: *T) {
+    local c := open()
+    local rows := ok(c.query("select g as n, 'x' || g as s, null::int as nothing from generate_series(1, 1000) g"))
+    expectEq(t, rows.length() as i64, 1000)
+    expectEq(t, rows.affected as i64, 1000)
+    expectEqStr(t, rows.tag.asStr(), "SELECT 1000")
+    expectEq(t, rows.column(0).oid as i64, OID_INT4)
+    local sum := 0
+    for row in rows {
+        sum += row.get<i32>("n")
+        if !row.isNull(2) || row.get<Option<i32>>("nothing").isSome() { expectTrue(t, false) }
+    }
+    expectEq(t, sum as i64, 500500)
+    expectEqStr(t, rows.get(999).get<String>("s").asStr(), "x1000")
+    local first := rows.first().unwrap()
+    expectTrue(t, wrong(t, first.tryGet<i32>("nowhere")).kind == ErrorKind.Decode)
+    expectTrue(t, wrong(t, first.tryGet<i32>("nothing")).kind == ErrorKind.Decode)
+    expectTrue(t, wrong(t, first.tryGet<i32>("s")).kind == ErrorKind.Decode)
+    expectTrue(t, wrong(t, first.tryAt<i32>(3)).kind == ErrorKind.Decode)
+    expectEq(t, ok(c.query("")).length() as i64, 0)
+    expectEq(t, ok(c.query("select")).width() as i64, 0)
+    expectTrue(t, wrong(t, c.scalar<i32>("select 1 where false", params())).kind == ErrorKind.NoRows)
+}
+
+fn values(t: *T) {
+    local c := open()
+    local name := String("O'Neil \\ \"x\" ğüş €")
+    local bytes := Bytes(String("\0\x01\xff\\"))
+    local id := parseUuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap()
+    local at := timestamp(2024, 2, 29, 12, 5, 7)
+    local day := date(1815, 12, 10)
+    local hour := TimeOfDay { micros: 3723000001 }
+    local list := Vec<i64>()
+    list.push(1)
+    list.push(-9000000000)
+    local words := Vec<Option<String>>()
+    words.push(Option.Some(name.clone()))
+    words.push(Option.None)
+    local none: Option<String> = Option.None
+    local sql := "select $1::text, $2::bytea, $3::uuid, $4::timestamptz, $5::date, $6::time, $7::bigint[], $8::text[], $9::text, $10::float8, $11::bool, $12::jsonb, $13::numeric, $4::timestamp, $14::bytea[], $15::real, $16::smallint"
+    local blobs := Vec<Bytes>()
+    blobs.push(Bytes(String("\0\xfe")))
+    // twice: the second time the statement is prepared and bytea comes as binary
+    for round in 0..3 {
+        local rows := ok(c.query(sql, params(&name, &bytes, id, at, day, hour, &list, &words, &none, 0.1, true, "{\"a\": [1, 2]}", "12345678901234567890.5", &blobs, 1.5, -7)))
+        local r := rows.get(0)
+        expectEqStr(t, r.at<String>(0).asStr(), name.asStr())
+        expectTrue(t, r.at<Bytes>(1).data.equals(&bytes.data))
+        expectEqStr(t, r.at<String>(1).asStr(), "\\x0001ff5c")
+        expectEqStr(t, r.at<Uuid>(2).text().asStr(), id.text().asStr())
+        expectEq(t, r.at<Timestamp>(3).micros, at.micros)
+        expectEq(t, r.at<Date>(4).days as i64, day.days as i64)
+        expectEq(t, r.at<TimeOfDay>(5).micros, hour.micros)
+        expectEq(t, *r.at<Vec<i64>>(6).get(1), -9000000000)
+        expectEq(t, r.at<Vec<Option<String>>>(7).length() as i64, 2)
+        expectTrue(t, r.at<Vec<Option<String>>>(7).get(1).isNone())
+        expectTrue(t, r.at<Option<String>>(8).isNone())
+        expectTrue(t, r.at<f64>(9) == 0.1)
+        expectTrue(t, r.at<bool>(10))
+        expectEqStr(t, r.at<String>(11).asStr(), "{\"a\": [1, 2]}")
+        expectEqStr(t, r.at<String>(12).asStr(), "12345678901234567890.5")
+        expectEq(t, r.at<Timestamp>(13).micros, at.micros)
+        expectTrue(t, r.at<Vec<Bytes>>(14).get(0).data.equals(&blobs.get(0).data))
+        expectTrue(t, r.at<f32>(15) == 1.5)
+        expectEq(t, r.at<i16>(16) as i64, -7)
+    }
+    // a time zone of the session changes the text, not the moment
+    ok(c.exec("set time zone 'Asia/Kolkata'"))
+    expectEq(t, ok(c.scalar<Timestamp>("select $1::timestamptz", params(at))).micros, at.micros)
+    // an empty array, and one as a condition
+    local empty := Vec<i32>()
+    expectEq(t, ok(c.scalar<i64>("select count(*) from generate_series(1, 9) g where g = any($1)", params(&empty))), 0)
+    expectEq(t, ok(c.scalar<i64>("select count(*) from generate_series(1::bigint, 9) g where g = any($1)", params(&list))), 1)
+}
+
+/// The dates the driver computes are those of the server, over a wide range.
+fn calendar(t: *T) {
+    local c := open()
+    local rows := ok(c.query("select d::date as d, (d::date - date '1970-01-01')::int as n from generate_series(timestamp '0044-03-15 BC', timestamp '9999-12-31', interval '97 days 7 hours') d"))
+    expectTrue(t, rows.length() > 30000)
+    local bad := 0
+    for row in rows {
+        local d := row.at<Date>(0)
+        if d.days != row.at<i32>(1) || !d.text().equals(&row.at<String>(0)) { bad++ }
+    }
+    expectEq(t, bad as i64, 0)
+}
+
+fn serverErrors(t: *T) {
+    local c := open()
+    ok(c.script("create temp table u (id int primary key, name text not null check (name <> '')); insert into u values (1, 'a')"))
+    local e := wrong(t, c.exec("insert into u values ($1, $2)", params(1, "b")))
+    expectTrue(t, e.kind == ErrorKind.Server && e.isUniqueViolation())
+    expectEqStr(t, e.table.asStr(), "u")
+    expectEqStr(t, e.constraint.asStr(), "u_pkey")
+    expectTrue(t, wrong(t, c.exec("insert into u values (2, null)")).isNotNullViolation())
+    expectTrue(t, wrong(t, c.exec("insert into u values (2, '')")).isCheckViolation())
+    local syntax := wrong(t, c.query("select 1 +"))
+    expectTrue(t, syntax.is("42601") && syntax.position > 0)
+    expectTrue(t, wrong(t, c.query("select $1::int", params("x"))).is("22P02"))
+    expectTrue(t, wrong(t, c.query("select $1::int")).is("08P01"))
+    // half of the rows had come when it failed
+    expectTrue(t, wrong(t, c.query("select 1 / (500 - g) from generate_series(1, 1000) g")).is("22012"))
+    expectEq(t, ok(c.exec("insert into u select g, 'x' from generate_series(2, 5) g")) as i64, 4)
+    expectEq(t, ok(c.exec("delete from u where id > $1", params(3))) as i64, 2)
+    // COPY through the wrong door
+    expectTrue(t, wrong(t, c.query("copy u from stdin")).kind == ErrorKind.Server)
+    expectTrue(t, wrong(t, c.script("copy u from stdin")).kind == ErrorKind.Server)
+    ok(c.query("copy u to stdout"))
+    ok(c.script("copy u to stdout"))
+    expectEq(t, ok(c.scalar<i32>("select 5", params())) as i64, 5)
+}
+
+fn scripts(t: *T) {
+    local c := open()
+    local all := ok(c.scriptRows("create temp table s (id int); insert into s values (1), (2); select * from s order by id; select 'x' as a, 'y' as b"))
+    expectEq(t, all.length() as i64, 4)
+    expectEq(t, all.get(1).affected as i64, 2)
+    expectEq(t, all.get(2).get(1).at<i32>(0) as i64, 2)
+    expectEqStr(t, all.get(3).get(0).get<String>("b").asStr(), "y")
+    // all or nothing
+    expectTrue(t, wrong(t, c.script("insert into s values (3); select 1 / 0")).is("22012"))
+    expectEq(t, ok(c.scalar<i64>("select count(*) from s", params())), 2)
+    ok(c.exec("do $$ begin raise notice 'hello %', 5; end $$"))
+    local notices := c.takeNotices()
+    expectEq(t, notices.length() as i64, 1)
+    expectEqStr(t, notices.get(0).message.asStr(), "hello 5")
+    expectEq(t, c.takeNotices().length() as i64, 0)
+}
+
+fn prepared(t: *T) {
+    local c := open("?sslmode=disable&statement_cache=4")
+    local count := "select count(*) from pg_prepared_statements where name like 'xl%'"
+    for i in 0..20 { expectEq(t, ok(c.scalar<i32>(format("select {} + $1::int", i % 7).asStr(), params(1))) as i64, (i % 7 + 1) as i64) }
+    expectTrue(t, ok(c.scalar<i64>(count, params())) <= 4)
+    // the table changes under a prepared statement
+    ok(c.script("create temp table p (a int); insert into p values (1)"))
+    expectEq(t, ok(c.query("select * from p")).width() as i64, 1)
+    ok(c.script("alter table p add column b text default 'new'"))
+    local rows := ok(c.query("select * from p"))
+    expectEq(t, rows.width() as i64, 2)
+    expectEqStr(t, rows.get(0).get<String>("b").asStr(), "new")
+    // someone deallocates them all
+    ok(c.script("deallocate all"))
+    expectEq(t, ok(c.query("select * from p")).width() as i64, 2)
+    // a statement that fails while it is prepared can be right later
+    expectTrue(t, wrong(t, c.query("select * from later")).is("42P01"))
+    ok(c.script("create temp table later (a int)"))
+    expectEq(t, ok(c.query("select * from later")).length() as i64, 0)
+    expectTrue(t, ok(c.scalar<i64>(count, params())) <= 4)
+    // nothing is kept
+    local bare := open("?sslmode=disable&statement_cache=0")
+    for i in 0..3 { expectEq(t, ok(bare.scalar<i32>("select $1::int", params(i))) as i64, i as i64) }
+    expectEq(t, ok(bare.scalar<i64>("select count(*) from pg_prepared_statements where name <> ''", params())), 0)
+}
+
+fn batches(t: *T) {
+    local c := open()
+    ok(c.script("create temp table b (id int primary key, s text)"))
+    local b := Batch()
+    for i in 0..5000 { b.add("insert into b values ($1, $2)", params(i, "some text that makes the batch longer than one window")) }
+    b.add("select count(*), repeat('x', 300000) from b", params())
+    local all := ok(c.batch(&b))
+    expectEq(t, all.length() as i64, 5001)
+    expectEq(t, all.get(4999).affected as i64, 1)
+    expectEq(t, all.get(5000).get(0).at<i64>(0), 5000)
+    // an error undoes the whole batch, and the connection goes on
+    local bad := Batch()
+    bad.add("insert into b values ($1, '')", params(6000))
+    bad.add("insert into b values ($1, '')", params(1))
+    bad.add("select 'never'", params())
+    expectTrue(t, wrong(t, c.batch(&bad)).isUniqueViolation())
+    expectEq(t, ok(c.scalar<i64>("select count(*) from b", params())), 5000)
+    expectEqStr(t, ok(c.scalar<String>("select 'never'", params())).asStr(), "never")
+    // answers larger than every buffer on the way
+    local large := Batch()
+    for i in 0..20 { large.add("select repeat('y', 1000000), $1::text", params(i)) }
+    expectEq(t, ok(c.batch(&large)).length() as i64, 20)
+    local none := Batch()
+    expectEq(t, ok(c.batch(&none)).length() as i64, 0)
+}
+
+fn streams(t: *T) {
+    local c := open()
+    {
+        local s := ok(c.stream("select g, repeat('z', 100) from generate_series(1, $1) g", params(10000), 300))
+        local sum: i64 = 0
+        while true {
+            local row := ok(s.next())
+            if row.isNone() { break }
+            sum += row.unwrap().at<i32>(0) as i64
+        }
+        expectEq(t, sum, 50005000)
+        expectTrue(t, ok(s.next()).isNone())
+        expectEq(t, ok(c.scalar<i32>("select 1", params())) as i64, 1)
+    }
+    {
+        local s := ok(c.stream("select g from generate_series(1, 1000000) g", params(), 10))
+        expectEq(t, ok(s.next()).unwrap().at<i32>(0) as i64, 1)
+        expectTrue(t, wrong(t, c.query("select 1")).kind == ErrorKind.Busy)
+    }
+    expectEq(t, ok(c.scalar<i32>("select 2", params())) as i64, 2)
+    expectTrue(t, wrong(t, c.stream("select * from nowhere", params(), 10)).is("42P01"))
+    local s := ok(c.stream("select 1 / (50 - g) from generate_series(1, 100) g", params(), 10))
+    local failed := false
+    for i in 0..100 {
+        local r := s.next()
+        if r.isErr() {
+            failed = r.unwrapErr().is("22012")
+            break
+        }
+    }
+    expectTrue(t, failed)
+    expectEq(t, ok(c.scalar<i32>("select 3", params())) as i64, 3)
+}
+
+// ---- rows as objects ----------------------------------------------------------------------------------------------------
+
+@fromRow
+class User {
+    id: i64
+    name: String
+    @rename("invited_by") invitedBy: Option<i64>
+    tags: Vec<String>
+    @skip seen: i32
+}
+
+@fromRow
+struct Point { x: i32, y: i32 }
+
+fn objects(t: *T) {
+    local c := open()
+    ok(c.script("create temp table users (id bigint, name text, invited_by bigint, tags text[]); insert into users values (1, 'ada', null, '{a,b}'), (2, 'bob', 1, '{}')"))
+    local all := ok(c.all<User>("select * from users order by id", params()))
+    expectEq(t, all.length() as i64, 2)
+    expectEqStr(t, all.get(0).name.asStr(), "ada")
+    expectTrue(t, all.get(0).invitedBy.isNone())
+    expectEqStr(t, all.get(0).tags.get(1).asStr(), "b")
+    expectEq(t, all.get(1).invitedBy.unwrapOr(0), 1)
+    expectEqStr(t, ok(c.one<User>("select * from users where id = $1", params(2))).name.asStr(), "bob")
+    expectTrue(t, ok(c.find<User>("select * from users where id = $1", params(3))).isNone())
+    expectTrue(t, wrong(t, c.one<User>("select * from users where id = 3", params())).kind == ErrorKind.NoRows)
+    expectTrue(t, wrong(t, c.all<User>("select id from users", params())).kind == ErrorKind.Decode)
+    local p := ok(c.one<Point>("select 3 as x, 4 as y", params()))
+    expectTrue(t, p.x == 3 && p.y == 4)
+}
+
+// ---- transactions -------------------------------------------------------------------------------------------------------
+
+fn count(e: *Executor) -> i64 { return ok(e.scalar<i64>("select count(*) from tx", params())) }
+
+fn transactions(t: *T) {
+    local c := open()
+    ok(c.script("create temp table tx (id int primary key)"))
+    {
+        local tx := ok(c.begin())
+        ok(tx.exec("insert into tx values (1)"))
+        ok(tx.commit())
+        expectTrue(t, wrong(t, tx.commit()).kind == ErrorKind.Closed)
+    }
+    expectEq(t, count(&c as *Executor), 1)
+    {
+        local tx := ok(c.begin())
+        ok(tx.exec("insert into tx values (2)"))
+        expectEq(t, count(&tx as *Executor), 2)
+    }
+    expectEq(t, count(&c as *Executor), 1)              // dropped: rolled back
+    {
+        local tx := ok(c.begin(TxOptions { isolation: Isolation.Serializable, readOnly: true, deferrable: true }))
+        expectEqStr(t, ok(tx.scalar<String>("show transaction_isolation", params())).asStr(), "serializable")
+        expectTrue(t, wrong(t, tx.exec("create table no (a int)")).is("25006"))
+        expectTrue(t, wrong(t, tx.query("select 1")).is("25P02"))
+        expectTrue(t, wrong(t, tx.commit()).kind == ErrorKind.Aborted)
+    }
+    // savepoints: an inner failure does not touch the outer one
+    {
+        local outer := ok(c.begin())
+        ok(outer.exec("insert into tx values (3)"))
+        {
+            local inner := ok(outer.begin())
+            expectTrue(t, wrong(t, inner.exec("insert into tx values (3)")).isUniqueViolation())
+        }
+        {
+            local inner := ok(outer.begin())
+            ok(inner.exec("insert into tx values (4)"))
+            local third := ok(inner.begin())
+            ok(third.exec("insert into tx values (5)"))
+            ok(third.rollback())
+            ok(inner.commit())
+        }
+        ok(outer.commit())
+    }
+    expectEq(t, count(&c as *Executor), 3)
+    // with a closure
+    ok(c.transaction(|tx: *Transaction| -> Result<bool, PgError> {
+        tx.exec("insert into tx values (6)")?
+        return Result.Ok(true)
+    }))
+    local e := wrong(t, c.transaction(|tx: *Transaction| -> Result<bool, PgError> {
+        tx.exec("insert into tx values (7)")?
+        tx.exec("insert into tx values (6)")?
+        return Result.Ok(true)
+    }))
+    expectTrue(t, e.isUniqueViolation())
+    expectEq(t, count(&c as *Executor), 4)
+    expectEq(t, c.s.depth as i64, 0)
+}
+
+// ---- COPY ---------------------------------------------------------------------------------------------------------------
+
+fn copies(t: *T) {
+    local c := open()
+    ok(c.script("create temp table k (id int, s text, b bytea, f float8)"))
+    local bytes := Bytes(String("\0\\\n"))
+    local none: Option<String> = Option.None
+    {
+        local into := ok(c.copyIn("copy k from stdin"))
+        expectTrue(t, wrong(t, c.query("select 1")).kind == ErrorKind.Busy)
+        for i in 0..20000 { ok(into.row(params(i, "a\tb\\c\nd\re", &bytes, 0.5))) }
+        ok(into.row(params(-1, &none, &none, &none)))
+        expectEq(t, ok(into.finish()) as i64, 20001)
+    }
+    local rows := ok(c.query("select s, b, f from k where id = 19999"))
+    expectEqStr(t, rows.get(0).at<String>(0).asStr(), "a\tb\\c\nd\re")
+    expectTrue(t, rows.get(0).at<Bytes>(1).data.equals(&bytes.data))
+    expectEq(t, ok(c.scalar<i64>("select count(*) from k where s is null and b is null", params())), 1)
+    // given up, and refused by the server
+    { ok(ok(c.copyIn("copy k (id) from stdin")).write(&String("1\n"))) }
+    expectEq(t, ok(c.scalar<i64>("select count(*) from k", params())), 20001)
+    {
+        local into := ok(c.copyIn("copy k (id) from stdin"))
+        ok(into.write(&String("one\n")))
+        expectTrue(t, wrong(t, into.finish()).is("22P02"))
+    }
+    expectTrue(t, wrong(t, c.copyIn("select 1")).kind == ErrorKind.Config)
+    expectTrue(t, wrong(t, c.copyIn("copy nowhere from stdin")).is("42P01"))
+    expectTrue(t, wrong(t, c.copyIn("copy k to stdout")).kind == ErrorKind.Config)
+    expectTrue(t, wrong(t, c.copyOut("copy k from stdin")).kind == ErrorKind.Config)
+    {
+        local data := ok(c.copyOut("copy (select g, 'v' || g from generate_series(1, 3) g) to stdout with (format csv)"))
+        local out := String()
+        ok(data.readAll(&out))
+        expectEqStr(t, out.asStr(), "1,v1\n2,v2\n3,v3\n")
+    }
+    {
+        local data := ok(c.copyOut("copy k to stdout"))
+        local out := String()
+        ok(data.read(&out))
+    }
+    expectEq(t, ok(c.scalar<i32>("select 4", params())) as i64, 4)
+}
+
+// ---- notifications, cancelling ------------------------------------------------------------------------------------------
+
+fn notifications(t: *T) {
+    local (a, b) = (open(), open())
+    ok(a.listen("My \"news\""))
+    expectTrue(t, ok(a.notification(10)).isNone())
+    local task := ctx.spawn(|| {
+        ctx.sleepFor(20)
+        ok(b.notify("My \"news\"", "one"))
+        ok(b.notify("My \"news\"", "two"))
+    })
+    local n := ok(a.notification(5000)).unwrap()
+    expectEqStr(t, n.payload.asStr(), "one")
+    expectEqStr(t, n.channel.asStr(), "My \"news\"")
+    task.join()
+    ok(a.query("select 1"))                             // it arrives with the answer to something else
+    expectEqStr(t, ok(a.notification(-1)).unwrap().payload.asStr(), "two")
+    ok(a.unlisten("My \"news\""))
+    ok(b.notify("My \"news\"", "three"))
+    expectTrue(t, ok(a.notification(20)).isNone())
+    // the server ends the connection
+    local pid := ok(a.scalar<i32>("select pg_backend_pid()", params()))
+    ok(b.query("select pg_terminate_backend($1)", params(pid)))
+    expectTrue(t, wrong(t, a.notification(5000)).is("57P01"))
+    expectFalse(t, a.isOpen())
+    expectTrue(t, wrong(t, a.query("select 1")).kind == ErrorKind.Closed)
+}
+
+/// Whether a statement with `mark` in its text still runs after at most a second.
+fn runs(c: *Connection, mark: str) -> bool {
+    local like := format("%{}%", mark)
+    for i in 0..100 {
+        if ok(c.scalar<i64>("select count(*) from pg_stat_activity where state = 'active' and pid <> pg_backend_pid() and query like $1", params(&like))) == 0 { return false }
+        ctx.sleepFor(10)
+    }
+    return true
+}
+
+fn cancelling(t: *T) {
+    local (a, b) = (open(), open())
+    // by request: the connection stays usable
+    local token := a.cancelToken()
+    local task := ctx.spawn(|| {
+        ctx.sleepFor(50)
+        ok(token.cancel(ctx))
+    })
+    expectTrue(t, wrong(t, a.query("select pg_sleep(20)")).is("57014"))
+    task.join()
+    expectEq(t, ok(a.scalar<i32>("select 1", params())) as i64, 1)
+    // by a timeout: the connection is given up, and the statement ends on the server as well
+    local start := nowMs()
+    local r: Result<Rows, PgError> = Result.Err(PgError(ErrorKind.Config, ""))
+    expectFalse(t, ctx.timeout(50, || { r = a.query("select pg_sleep(20), 'by timeout'") }))
+    expectTrue(t, wrong(t, r).kind == ErrorKind.TimedOut)
+    expectTrue(t, nowMs() - start < 5000)
+    expectFalse(t, a.isOpen())
+    expectFalse(t, runs(&b, "by timeout"))
+    // by cancelling the task
+    local other := open()
+    local seen := false
+    local sleeper := ctx.spawn(|| {
+        local x := other.query("select pg_sleep(20), 'by cancel'")
+        seen = x.unwrapErr().kind == ErrorKind.Cancelled
+    })
+    ctx.sleepFor(50)
+    sleeper.cancel()
+    sleeper.join()
+    expectTrue(t, seen)
+    expectFalse(t, runs(&b, "by cancel"))
+}
+
+// ---- pool ---------------------------------------------------------------------------------------------------------------
+
+fn pools(t: *T) {
+    local options := poolOptions()
+    options.maxSize = 4
+    local target := url("trusted", "?sslmode=disable&application_name=pool")
+    local pool := ok(openPool(ctx, target.asStr(), options))
+    expectEq(t, pool.stats().open as i64, 0)
+    ok(pool.script("drop table if exists pooled; create table pooled (id int primary key, pid int)"))
+    // many tasks, few connections
+    local (done, most) = (0, 0 as usize)
+    local tasks := ctx.pending()
+    local shared := &pool
+    for i in 0..200 {
+        ctx.spawn(move || {
+            ok(shared.exec("insert into pooled values ($1, pg_backend_pid())", params(i)))
+        })
+    }
+    while ctx.pending() > tasks {
+        if pool.stats().open > most { most = pool.stats().open }
+        ctx.sleepFor(1)
+    }
+    expectEq(t, ok(pool.scalar<i64>("select count(*) from pooled", params())), 200)
+    expectTrue(t, ok(pool.scalar<i64>("select count(distinct pid) from pooled", params())) <= 4)
+    expectTrue(t, most <= 4 && pool.stats().idle <= 4)
+    expectEq(t, pool.stats().waiting as i64, 0)
+    // what a borrower leaves behind does not reach the next one
+    {
+        local c := ok(pool.acquire())
+        ok(c.exec("begin"))
+        ok(c.exec("delete from pooled"))
+    }
+    {
+        local c := ok(pool.acquire())
+        local tx := ok(c.begin())
+        ok(tx.exec("delete from pooled"))
+        wrong(t, tx.exec("select 1 / 0"))
+    }
+    expectEq(t, ok(pool.scalar<i64>("select count(*) from pooled", params())), 200)
+    ok(pool.transaction(|tx: *Transaction| -> Result<bool, PgError> {
+        tx.exec("delete from pooled where id >= 100")?
+        return Result.Ok(true)
+    }))
+    expectEq(t, ok(pool.scalar<i64>("select count(*) from pooled", params())), 100)
+    ok(pool.script("drop table pooled"))
+}
+
+fn poolLimits(t: *T) {
+    local options := poolOptions()
+    options.maxSize = 1
+    options.acquireTimeout = 60
+    options.checkAfter = 0
+    options.idleTimeout = 100
+    local target := url("trusted", "?sslmode=disable")
+    local pool := ok(openPool(ctx, target.asStr(), options))
+    {
+        local held := ok(pool.acquire())
+        expectTrue(t, wrong(t, pool.query("select 1")).kind == ErrorKind.TimedOut)
+    }
+    // the server ends an idle connection: the pool notices and opens another
+    local pid := ok(pool.scalar<i32>("select pg_backend_pid()", params()))
+    local c := open()
+    ok(c.query("select pg_terminate_backend($1)", params(pid)))
+    ctx.sleepFor(20)
+    options = poolOptions()
+    local next := ok(pool.scalar<i32>("select pg_backend_pid()", params()))
+    expectTrue(t, next != pid)
+    // unused for too long
+    ctx.sleepFor(150)
+    expectTrue(t, ok(pool.scalar<i32>("select pg_backend_pid()", params())) != next)
+    // a server that is not there
+    local nowhere := ok(openPool(ctx, "postgres://localhost:1/x"))
+    expectTrue(t, wrong(t, nowhere.query("select 1")).kind == ErrorKind.Io)
+    expectEq(t, nowhere.stats().open as i64, 0)
+    // closing
+    {
+        local held := ok(pool.acquire())
+        pool.close()
+        expectTrue(t, wrong(t, pool.query("select 1")).kind == ErrorKind.Closed)
+        expectEq(t, ok(held.scalar<i32>("select 1", params())) as i64, 1)
+    }
+    expectEq(t, pool.stats().open as i64, 0)
+}
+
+@entry fn main() -> i32 {
+    local at := environment(&String("XLPG_PORT"))
+    if at.isNone() {
+        println("skipped: XLPG_PORT is not set (see test/server.sh)")
+        return 0
+    }
+    port = new String(at.unwrap().asStr())
+    ctx = new FiberContext()
+    local s := Suite { }
+    suiteInit(&s)
+    local code: i32 = 1
+    ctx.spawn(|| {
+        test(&s, "logins", logins)
+        test(&s, "logins refused", loginsRefused)
+        test(&s, "tls", tls)
+        test(&s, "queries", queries)
+        test(&s, "values", values)
+        test(&s, "calendar", calendar)
+        test(&s, "server errors", serverErrors)
+        test(&s, "scripts and notices", scripts)
+        test(&s, "prepared statements", prepared)
+        test(&s, "batches", batches)
+        test(&s, "streams", streams)
+        test(&s, "rows as objects", objects)
+        test(&s, "transactions", transactions)
+        test(&s, "copy", copies)
+        test(&s, "notifications", notifications)
+        test(&s, "cancelling", cancelling)
+        test(&s, "pool", pools)
+        test(&s, "pool limits", poolLimits)
+        code = suiteRun(&s)
+    })
+    ctx.run()
+    delete ctx
+    return code
+}
