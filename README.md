@@ -139,8 +139,8 @@ added for the whole program with `trustSetBundle` of the standard library.
 ## Development
 
 ```sh
-test/run.sh xlc ../xl-std/src ../xl-fiber ../xl-color                          # with an installed PostgreSQL
-PGIMAGE=postgres:19 test/run.sh xlc ../xl-std/src ../xl-fiber ../xl-color      # with a container
+test/run.sh                             # with an installed PostgreSQL
+PGIMAGE=postgres:19 test/run.sh         # with a container
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under the [Apache License 2.0](LICENSE).
