@@ -20,7 +20,7 @@
   "packages": {
     ".": {
       "package-name": "xl-postgres",
-      "extra-files": ["src/version.xl"]
+      "extra-files": ["src/version.xl", "test/unit.test.xl"]
     }
   }
 }
