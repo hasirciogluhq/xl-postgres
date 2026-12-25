@@ -1,0 +1,343 @@
+// What needs no server: the URL, the messages, the logins and the conversion of values.
+from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expectTrue, expectFalse, String, Vec, Option, Result
+from "std/encoding/endian" import putBe, readBe
+from "../index" import version, parseUrl, Config, SslMode, PgError, ErrorKind, Params, params, quoteIdentifier
+from "../index" import Raw, FromSql, Timestamp, Date, TimeOfDay, Uuid, Bytes, date, timestamp, parseTimestamp, parseDate, parseUuid
+from "../values" import decode
+from "../wire" import Message, beginMessage, endMessage, putText, putStartup, readColumns, readError, tagRows
+from "../scram" import Scram, md5Password
+
+fn versionString(t: *T) {
+    expectEqStr(t, version(), "0.1.0") // x-release-please-version
+}
+
+// ---- URLs ---------------------------------------------------------------------------------------------------------------
+
+fn urlFull(t: *T) {
+    local c := parseUrl("postgres://ad%40a:p%3Aw%2F@db.example.com:6543/my%20shop?sslmode=require&application_name=shop&connect_timeout=3&search_path=a,b&statement_cache=0").unwrap()
+    expectEqStr(t, c.user.asStr(), "ad@a")
+    expectEqStr(t, c.password.asStr(), "p:w/")
+    expectEqStr(t, c.host.asStr(), "db.example.com")
+    expectEq(t, c.port as i64, 6543)
+    expectEqStr(t, c.database.asStr(), "my shop")
+    expectTrue(t, c.sslMode == SslMode.Require)
+    expectEqStr(t, c.applicationName.asStr(), "shop")
+    expectEq(t, c.connectTimeout, 3000)
+    expectEq(t, c.statementCache as i64, 0)
+    expectEqStr(t, c.settings.get(0).1.asStr(), "a,b")
+    local again := c.clone()
+    expectEqStr(t, again.settings.get(0).0.asStr(), "search_path")
+}
+
+fn urlDefaults(t: *T) {
+    local c := parseUrl("postgresql://").unwrap()
+    expectEqStr(t, c.host.asStr(), "localhost")
+    expectEqStr(t, c.user.asStr(), "postgres")
+    expectEq(t, c.port as i64, 5432)
+    expectEq(t, c.database.length() as i64, 0)
+    expectTrue(t, c.sslMode == SslMode.Prefer)
+    local v6 := parseUrl("postgres://u@[::1]:5433/x").unwrap()
+    expectEqStr(t, v6.host.asStr(), "::1")
+    expectEq(t, v6.port as i64, 5433)
+    expectEqStr(t, parseUrl("postgres://u:a@b@h/x").unwrap().password.asStr(), "a@b")
+}
+
+fn refused(t: *T, url: str) {
+    local r := parseUrl(url)
+    expectTrue(t, r.isErr())
+    if r.isErr() { expectTrue(t, r.unwrapErr().kind == ErrorKind.Config) }
+}
+
+fn urlWrong(t: *T) {
+    refused(t, "")
+    refused(t, "mysql://localhost")
+    refused(t, "postgres://h:99999/x")
+    refused(t, "postgres://h:port/x")
+    refused(t, "postgres://a%4@h")
+    refused(t, "postgres://a%00@h")
+    refused(t, "postgres://[::1/x")
+    refused(t, "postgres://[::1]5432/x")
+    refused(t, "postgres://h/x?sslmode=maybe")
+    refused(t, "postgres://h/x?colour=red")
+    refused(t, "postgres://h/x?sslmode")
+}
+
+// ---- messages -----------------------------------------------------------------------------------------------------------
+
+fn startup(t: *T) {
+    local c := Config()
+    c.user = String("ada")
+    local out := String()
+    putStartup(&out, &c)
+    expectEq(t, readBe(&out, 0, 4).unwrap() as i64, out.length() as i64)
+    expectEq(t, readBe(&out, 4, 4).unwrap() as i64, 196608)
+    expectTrue(t, out.contains("user\0ada\0"))
+    expectTrue(t, out.contains("client_encoding\0UTF8\0"))
+    expectFalse(t, out.contains("database"))
+    expectTrue(t, out.endsWith("\0\0"))
+}
+
+fn columns(t: *T) {
+    local m := Message()
+    m.kind = b'T'
+    putBe(&m.body, 1, 2)
+    putText(&m.body, "id")
+    putBe(&m.body, 16384, 4)
+    putBe(&m.body, 1, 2)
+    putBe(&m.body, 23, 4)
+    putBe(&m.body, 4, 2)
+    putBe(&m.body, 0xffffffff, 4)
+    putBe(&m.body, 0, 2)
+    local list := readColumns(&m).unwrap()
+    expectEq(t, list.length() as i64, 1)
+    expectEqStr(t, list.get(0).name.asStr(), "id")
+    expectEq(t, list.get(0).oid as i64, 23)
+    expectEq(t, list.get(0).modifier as i64, -1)
+    // cut short anywhere, it is refused and nothing outside is read
+    for n in 0..m.body.length() {
+        local cut := Message()
+        cut.body = m.body.slice(0, n)
+        local r := readColumns(&cut)
+        expectTrue(t, r.isNone() || n < 2)
+    }
+}
+
+fn serverErrors(t: *T) {
+    local m := Message()
+    m.body.append("SFEHLER\0VERROR\0C23505\0Mduplicate key\0DKey (id)=(1)\0tusers\0nusers_pkey\0P17\0\0")
+    local e := readError(&m)
+    expectEqStr(t, e.severity.asStr(), "ERROR")
+    expectTrue(t, e.isUniqueViolation())
+    expectTrue(t, e.is("23"))
+    expectFalse(t, e.is("22"))
+    expectFalse(t, e.isRetryable())
+    expectEqStr(t, e.constraint.asStr(), "users_pkey")
+    expectEq(t, e.position as i64, 17)
+    expectTrue(t, e.text().startsWith("ERROR 23505: duplicate key (at character 17)\n  detail: Key"))
+    local broken := Message()
+    broken.body.append("Mno end")
+    expectEqStr(t, readError(&broken).message.asStr(), "")
+}
+
+fn tags(t: *T) {
+    expectEq(t, tagRows("INSERT 0 15") as i64, 15)
+    expectEq(t, tagRows("SELECT 3") as i64, 3)
+    expectEq(t, tagRows("CREATE TABLE") as i64, 0)
+    expectEq(t, tagRows("") as i64, 0)
+}
+
+// ---- logins -------------------------------------------------------------------------------------------------------------
+
+/// The example of RFC 7677, section 3. The user name in it is not empty, so it goes in by hand.
+fn scramRfc(t: *T) {
+    local s := Scram(String("rOprNGfwEbeRWgbNEkqO"))
+    s.sent = String("n=user,r=rOprNGfwEbeRWgbNEkqO")
+    local challenge := String("r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+    local password := String("pencil")
+    local answer := s.answer(&challenge, &password).unwrap()
+    expectEqStr(t, answer.asStr(), "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    local good := String("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+    local bad := String("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=")
+    expectTrue(t, s.verify(&good))
+    expectFalse(t, s.verify(&bad))
+}
+
+fn scramWrong(t: *T) {
+    local password := String("pencil")
+    for text in ["r=other123,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", "r=abc,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", "r=abcd,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0",
+                 "r=abcd,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=99999999999", "r=abcd,s=*,i=4096", "r=abcd", ""] {
+        local s := Scram(String("abc"))
+        local challenge := String(*text)
+        expectTrue(t, s.answer(&challenge, &password).isNone())
+        local last := String("v=")
+        expectFalse(t, s.verify(&last))
+    }
+}
+
+fn md5Login(t: *T) {
+    // what PostgreSQL computes: 'md5' || md5(md5('secret' || 'ada')::bytea || '\x01020304')
+    local (user, password) = (String("ada"), String("secret"))
+    expectEqStr(t, md5Password(&user, &password, "\x01\x02\x03\x04").asStr(), "md5164dbcd37c01a78e869e72965960a754")
+}
+
+// ---- parameters ---------------------------------------------------------------------------------------------------------
+
+/// Parameter `i` as text; "NULL" for NULL.
+fn sent(p: *Params, i: usize) -> String {
+    local at: usize = 0
+    for k in 0..i {
+        local len := readBe(&p.values, at, 4).unwrap()
+        at += 4 + (len == 0xffffffff ? 0 : len as usize)
+    }
+    local len := readBe(&p.values, at, 4).unwrap()
+    return len == 0xffffffff ? String("NULL") : p.values.slice(at + 4, len as usize)
+}
+
+fn parameters(t: *T) {
+    local name := String("ada")
+    local none: Option<i32> = Option.None
+    local some: Option<String> = Option.Some(String("x"))
+    local p := params(1, -7 as i64, "a'b", &name, true, 0.1, &none, &some, 18446744073709551615 as u64, name.length())
+    expectEq(t, p.count as i64, 10)
+    expectEq(t, p.formats.length() as i64, 20)
+    local want := ["1", "-7", "a'b", "ada", "t", "0.1", "NULL", "x", "18446744073709551615", "3"]
+    for w, i in want { expectEqStr(t, sent(&p, i as usize).asStr(), *w) }
+    expectEq(t, params().count as i64, 0)
+}
+
+fn arrays(t: *T) {
+    local ids := Vec<i32>()
+    ids.push(1)
+    ids.push(-2)
+    local words := Vec<Option<String>>()
+    words.push(Option.Some(String("a\"b\\c")))
+    words.push(Option.None)
+    words.push(Option.Some(String("NULL")))
+    local grid := Vec<Vec<i32>>()
+    grid.push(ids.clone())
+    grid.push(ids.clone())
+    local bytes := Vec<Bytes>()
+    bytes.push(Bytes(String("\x00\xff")))
+    local none := Vec<i64>()
+    local p := params(&ids, &words, &grid, &bytes, &none, 5)
+    expectEqStr(t, sent(&p, 0).asStr(), "{\"1\",\"-2\"}")
+    expectEqStr(t, sent(&p, 1).asStr(), "{\"a\\\"b\\\\c\",NULL,\"NULL\"}")
+    expectEqStr(t, sent(&p, 2).asStr(), "{{\"1\",\"-2\"},{\"1\",\"-2\"}}")
+    expectEqStr(t, sent(&p, 3).asStr(), "{\"\\\\x00ff\"}")
+    expectEqStr(t, sent(&p, 4).asStr(), "{}")
+    expectEqStr(t, sent(&p, 5).asStr(), "5")
+}
+
+// ---- values -------------------------------------------------------------------------------------------------------------
+
+fn text(s: str) -> Raw { return Raw { data: s, null: false, binary: false } }
+
+fn reads<V: FromSql>(s: str) -> Option<V> {
+    local raw := text(s)
+    return decode<V>(&raw)
+}
+
+fn numbers(t: *T) {
+    expectEq(t, reads<i16>("-32768").unwrap() as i64, -32768)
+    expectTrue(t, reads<i16>("32768").isNone())
+    expectEq(t, reads<i32>("2147483647").unwrap() as i64, 2147483647)
+    expectTrue(t, reads<i32>("-2147483649").isNone())
+    expectTrue(t, reads<i64>("-9223372036854775808").unwrap() == -9223372036854775807 - 1)
+    expectTrue(t, reads<i64>("9223372036854775808").isNone())
+    expectTrue(t, reads<u64>("18446744073709551615").unwrap() == 0xffffffffffffffff)
+    expectTrue(t, reads<u32>("-1").isNone())
+    expectTrue(t, reads<i32>("").isNone() && reads<i32>("-").isNone() && reads<i32>("1x").isNone())
+    expectTrue(t, reads<f64>("0.1").unwrap() == 0.1)
+    expectTrue(t, reads<f64>("-Infinity").unwrap() < -1.0e308)
+    local nan := reads<f64>("NaN").unwrap()
+    expectTrue(t, nan != nan)
+    expectTrue(t, reads<bool>("t").unwrap())
+    expectTrue(t, reads<bool>("true").isNone())
+    local null := Raw { data: "", null: true, binary: false }
+    expectTrue(t, decode<i32>(&null).isNone())
+    expectTrue(t, decode<Option<i32>>(&null).unwrap().isNone())
+    expectEq(t, reads<Option<i32>>("5").unwrap().unwrap() as i64, 5)
+    expectTrue(t, reads<Option<i32>>("x").isNone())
+}
+
+fn arrayValues(t: *T) {
+    local a := reads<Vec<i32>>("{1,-2,3}").unwrap()
+    expectEq(t, a.length() as i64, 3)
+    expectEq(t, *a.get(1) as i64, -2)
+    expectEq(t, reads<Vec<i32>>("{}").unwrap().length() as i64, 0)
+    expectEq(t, *reads<Vec<i32>>("[0:1]={7,8}").unwrap().get(1) as i64, 8)
+    expectTrue(t, reads<Vec<i32>>("{1,NULL}").isNone())
+    expectTrue(t, reads<Vec<i32>>("1,2").isNone())
+    local s := reads<Vec<Option<String>>>("{\"a,\\\"b\\\\\",NULL,\"NULL\",\"\",c d}").unwrap()
+    expectEq(t, s.length() as i64, 5)
+    expectEqStr(t, inside(s.get(0)).asStr(), "a,\"b\\")
+    expectTrue(t, s.get(1).isNone())
+    expectEqStr(t, inside(s.get(2)).asStr(), "NULL")
+    expectEqStr(t, inside(s.get(3)).asStr(), "")
+    expectEqStr(t, inside(s.get(4)).asStr(), "c d")
+    local g := reads<Vec<Vec<String>>>("{{a,\"}\\\"\"},{b,c}}").unwrap()
+    expectEq(t, g.length() as i64, 2)
+    expectEqStr(t, g.get(0).get(1).asStr(), "}\"")
+    expectEqStr(t, g.get(1).get(1).asStr(), "c")
+}
+
+fn inside(o: *Option<String>) -> String {
+    switch *o {
+        case Option.Some(s) { return s.clone() }
+        case Option.None { return String("none") }
+    }
+}
+
+fn bytesAndUuids(t: *T) {
+    local b := reads<Bytes>("\\x00ff10").unwrap()
+    expectEq(t, b.data.length() as i64, 3)
+    expectEq(t, b.data.at(1) as i64, 255)
+    expectTrue(t, reads<Bytes>("\\x0").isNone() && reads<Bytes>("abc").isNone() && reads<Bytes>("\\xzz").isNone())
+    expectEq(t, reads<Bytes>("\\x").unwrap().data.length() as i64, 0)
+    local raw := Raw { data: "a\0b", null: false, binary: true }
+    expectEq(t, decode<Bytes>(&raw).unwrap().data.length() as i64, 3)
+    expectEqStr(t, decode<String>(&raw).unwrap().asStr(), "\\x610062")
+    local u := parseUuid("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap()
+    expectEqStr(t, u.text().asStr(), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+    expectTrue(t, parseUuid("a0eebc99").isNone())
+}
+
+fn moment(t: *T, s: str, micros: i64, back: str) {
+    local m := parseTimestamp(s)
+    expectTrue(t, m.isSome())
+    if m.isNone() { return }
+    local at := m.unwrap()
+    expectEq(t, at.micros, micros)
+    expectEqStr(t, at.text().asStr(), back)
+}
+
+fn times(t: *T) {
+    moment(t, "1970-01-01 00:00:00+00", 0, "1970-01-01 00:00:00+00")
+    moment(t, "2024-02-29 13:05:00.25+01", 1709208300250000, "2024-02-29 12:05:00.25+00")
+    moment(t, "2024-02-29T12:05:00Z", 1709208300000000, "2024-02-29 12:05:00+00")
+    moment(t, "1969-12-31 23:59:59.999999", -1, "1969-12-31 23:59:59.999999+00")
+    moment(t, "1900-01-01 00:00:00-00:19:32", -2208987628000000, "1900-01-01 00:19:32+00")
+    moment(t, "0044-03-15 12:00:00+00 BC", -63517780800000000, "0044-03-15 12:00:00+00 BC")
+    moment(t, "10000-01-01 00:00:00+00", 253402300800000000, "10000-01-01 00:00:00+00")
+    moment(t, "infinity", 9223372036854775807, "infinity")
+    for s in ["", "2024-02-30 00:00:00", "2024-02-29", "2024-02-29 25:00:00", "2024-02-29 12:00:00+1", "2024-02-29 12:00:00 x"] {
+        expectTrue(t, parseTimestamp(*s).isNone())
+    }
+    local d := date(2024, 2, 29)
+    expectEqStr(t, d.text().asStr(), "2024-02-29")
+    expectEq(t, parseDate("2024-02-29").unwrap().days as i64, d.days as i64)
+    expectTrue(t, parseDate("2023-02-29").isNone())
+    expectEqStr(t, reads<TimeOfDay>("23:59:59.5").unwrap().text().asStr(), "23:59:59.5")
+    local at := timestamp(2024, 2, 29, 12, 5, 7)
+    local dt := at.dateTime()
+    expectTrue(t, dt.year == 2024 && dt.month == 2 && dt.day == 29 && dt.hour == 12 && dt.minute == 5 && dt.second == 7)
+    expectEq(t, at.unixSeconds(), 1709208307)
+}
+
+fn identifiers(t: *T) {
+    expectEqStr(t, quoteIdentifier("my \"table\"").asStr(), "\"my \"\"table\"\"\"")
+}
+
+@entry fn main() -> i32 {
+    local s := Suite { }
+    suiteInit(&s)
+    test(&s, "version", versionString)
+    test(&s, "url: all parts", urlFull)
+    test(&s, "url: defaults, IPv6", urlDefaults)
+    test(&s, "url: refused", urlWrong)
+    test(&s, "startup message", startup)
+    test(&s, "row description", columns)
+    test(&s, "error response", serverErrors)
+    test(&s, "command tags", tags)
+    test(&s, "scram: RFC 7677", scramRfc)
+    test(&s, "scram: malformed challenges", scramWrong)
+    test(&s, "md5 password", md5Login)
+    test(&s, "parameters", parameters)
+    test(&s, "array parameters", arrays)
+    test(&s, "numbers, bool, null", numbers)
+    test(&s, "arrays", arrayValues)
+    test(&s, "bytea and uuid", bytesAndUuids)
+    test(&s, "dates and times", times)
+    test(&s, "quoted identifiers", identifiers)
+    return suiteRun(&s)
+}
