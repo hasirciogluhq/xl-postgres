@@ -562,9 +562,9 @@ fn pools(t: *T) {
 fn poolLimits(t: *T) {
     local options := poolOptions()
     options.maxSize = 1
-    options.acquireTimeout = 60
+    options.acquireTimeout = 2000           // connecting counts too, and starting a backend takes long on Windows
     options.checkAfter = 0
-    options.idleTimeout = 100
+    options.idleTimeout = 1000
     local target := url("trusted", "?sslmode=disable")
     local pool := ok(openPool(ctx, target.asStr(), options))
     {
@@ -575,12 +575,11 @@ fn poolLimits(t: *T) {
     local pid := ok(pool.scalar<i32>("select pg_backend_pid()", params()))
     local c := open()
     ok(c.query("select pg_terminate_backend($1)", params(pid)))
-    ctx.sleepFor(20)
-    options = poolOptions()
+    ctx.sleepFor(200)
     local next := ok(pool.scalar<i32>("select pg_backend_pid()", params()))
     expectTrue(t, next != pid)
     // unused for too long
-    ctx.sleepFor(150)
+    ctx.sleepFor(1200)
     expectTrue(t, ok(pool.scalar<i32>("select pg_backend_pid()", params())) != next)
     // a server that is not there
     local nowhere := ok(openPool(ctx, "postgres://localhost:1/x"))
