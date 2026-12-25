@@ -1,0 +1,655 @@
+// Session: one logged-in connection and the state both sides share: prepared statements, the transaction, what arrived on the side.
+// The public types (executor.xl, connection.xl, ...) are thin handles on it.
+from "std" import String, Vec, Option, Result, Rc, rcOf, HashMap, format, base64Encode, base64EncodedLen
+from "std/encoding/endian" import putBe
+from "std/sys" import sysRandom
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
+from "error" import PgError, ErrorKind, failedWith
+from "config" import Config, SslMode
+from "channel" import Channel, openChannel
+from "wire" import Message, Column, beginMessage, endMessage, putText, putEmpty, putStartup, putPassword, putSaslFirst, putSaslNext
+from "wire" import putQuery, putParse, putDescribePortal, putExecute, putCloseStatement, putCancel, putCopyFail
+from "wire" import readColumns, readError, tagRows
+from "scram" import Scram, md5Password
+from "params" import Params
+from "rows" import Rows, Columns
+from "values" import OID_BYTEA
+
+define MAX_NOTICES = 64             // older ones are forgotten
+
+/// A prepared statement on the server.
+class Statement {
+    name: String
+    columns: Rc<Columns>        // with the formats to ask for; meaningful once `known`
+    known: bool                 // the server has accepted and described it
+    used: u64                   // `Session.clock` when it last ran
+
+    fn init(self, name: String) {
+        self.name = name
+        self.columns = rcOf(Columns(Vec<Column>()))
+    }
+}
+
+/// A statement that was sent and whose answer is still to be read.
+export class Pending {
+    sql: String
+    name: String                // of the prepared statement; empty when it is not kept
+    fresh: bool                 // parsed now, so its columns are described in the answer
+    columns: Rc<Columns>
+
+    fn init(self, sql: String, name: String, fresh: bool, columns: Rc<Columns>) {
+        self.sql = sql
+        self.name = name
+        self.fresh = fresh
+        self.columns = columns
+    }
+}
+
+/// How the answer to a statement ended.
+export enum Outcome: i32 {
+    Done            // all of it was read
+    Suspended       // the row limit was reached; there may be more
+}
+
+/// What NOTIFY sent.
+export class Notification {
+    channel: String
+    payload: String
+    pid: u32                    // the server process of the sender
+
+    fn init(self, channel: String, payload: String, pid: u32) {
+        self.channel = channel
+        self.payload = payload
+        self.pid = pid
+    }
+}
+
+/// Ends the statement a connection is running, from any other task.
+export class CancelToken {
+    config: Config
+    secure: bool
+    pid: u32
+    key: String
+
+    fn init(self, config: Config, secure: bool, pid: u32, key: String) {
+        self.config = config
+        self.secure = secure
+        self.pid = pid
+        self.key = key
+    }
+
+    /// Asks the server to cancel what the connection is doing. True means that the request arrived, not that there was something to
+    /// cancel: the running statement then fails with SQLSTATE 57014.
+    fn cancel(self, ctx: *FiberContext) -> Result<bool, PgError> {
+        local ch := openChannel(ctx, &self.config.host, self.config.port)?
+        defer { delete ch }
+        if self.secure { ch.startTls(&self.config.host)? }
+        putCancel(&ch.out, self.pid, &self.key)
+        ch.flush()?
+        ch.fill()                       // the server answers by closing
+        return Result.Ok(true)
+    }
+}
+
+export class Session {
+    ctx: *FiberContext
+    config: Config
+    ch: *Channel
+    secure: bool
+    pid: u32
+    key: String
+    status: u8                  // of the last ReadyForQuery: `I` idle, `T` in a transaction, `E` in a failed one
+    busy: bool                  // a statement, a stream or a COPY is under way
+    broken: bool
+    depth: usize                // transactions and savepoints open
+    listening: bool
+    copyRefused: bool           // the Sync sent with the last statement was lost
+    parameters: HashMap<String, String>         // what the server reports: server_version, TimeZone, ...
+    statements: HashMap<String, Statement>      // by SQL text
+    stale: Vec<String>          // names of statements to close with the next request
+    clock: u64
+    names: u64
+    notices: Vec<PgError>
+    notifications: Vec<Notification>
+    m: Message
+    openedAt: i64               // ms, `nowMs`
+    usedAt: i64
+
+    fn init(self, ctx: *FiberContext, config: *Config, ch: *Channel) {
+        self.ctx = ctx
+        self.config = config.clone()
+        self.ch = ch
+        self.m = Message()
+        self.status = b'I'
+        self.parameters = HashMap<String, String>()
+        self.statements = HashMap<String, Statement>()
+        self.openedAt = nowMs()
+        self.usedAt = self.openedAt
+    }
+
+    fn drop(self) {
+        self.close()
+        delete self.ch
+    }
+
+    /// Says goodbye, when that does not interrupt anything, and closes the socket.
+    fn close(self) {
+        if !self.broken && !self.busy && self.ctx.inFiber() {
+            putEmpty(&self.ch.out, b'X')
+            self.ch.flush()
+        }
+        self.broken = true
+        self.ch.close()
+    }
+
+    // ---- errors ---------------------------------------------------------------------------------------------------------
+
+    /// The connection cannot go on after `e`: closes it, and when the task was interrupted stops the statement on the server too.
+    fn fail(self, e: PgError) -> PgError {
+        if self.broken { return e }
+        self.broken = true
+        self.ch.close()
+        if self.busy && self.pid != 0 && (e.kind == ErrorKind.TimedOut || e.kind == ErrorKind.Cancelled) && self.ctx.inFiber() {
+            local (token, ctx) = (new CancelToken(self.config.clone(), self.secure, self.pid, self.key.clone()), self.ctx)
+            ctx.spawn(move || {
+                ctx.timeout(5000, || { token.cancel(ctx) })
+                delete token
+            })
+        }
+        return e
+    }
+
+    fn token(self) -> CancelToken { return CancelToken(self.config.clone(), self.secure, self.pid, self.key.clone()) }
+
+    /// Claims the connection for one operation.
+    fn begin(self) -> Result<bool, PgError> {
+        if self.broken { return Result.Err(PgError(ErrorKind.Closed, "the connection is closed")) }
+        if self.busy {
+            return Result.Err(PgError(ErrorKind.Busy, "the connection is in use: by another fiber, or by an open stream or COPY"))
+        }
+        self.busy = true
+        return Result.Ok(true)
+    }
+
+    fn end(self) {
+        self.busy = false
+        self.usedAt = nowMs()
+    }
+
+    // ---- messages -------------------------------------------------------------------------------------------------------
+
+    fn flush(self) -> Result<bool, PgError> {
+        switch self.ch.flush() {
+            case Result.Ok(v) { return Result.Ok(v) }
+            case Result.Err(e) { return Result.Err(self.fail(e)) }
+        }
+    }
+
+    /// Reads the next message of an answer into `self.m`; what the server sends on its own account is put aside.
+    fn next(self) -> Result<u8, PgError> {
+        while true {
+            switch self.ch.next(&self.m) {
+                case Result.Ok(v) { }
+                case Result.Err(e) { return Result.Err(self.fail(e)) }
+            }
+            if !self.aside() { return Result.Ok(self.m.kind) }
+        }
+        return Result.Ok(0)
+    }
+
+    /// Takes a message that belongs to no statement. False when `m` is not one.
+    fn aside(self) -> bool {
+        local r := self.m.reader()
+        switch self.m.kind {
+            case b'N' {
+                if self.notices.length() >= MAX_NOTICES { self.notices.remove(0) }
+                self.notices.push(readError(&self.m))
+            }
+            case b'S' {
+                local name := String(r.text())
+                self.parameters.put(name, String(r.text()))
+            }
+            case b'A' {
+                local pid := r.word()
+                local channel := String(r.text())
+                self.notifications.push(Notification(channel, String(r.text()), pid))
+            }
+            default { return false }
+        }
+        return true
+    }
+
+    /// Reads what the server sends on its own account until there is a notification. An interruption leaves the connection usable.
+    fn listenOn(self) -> Result<bool, PgError> {
+        while self.notifications.isEmpty() {
+            self.ch.await()?
+            switch self.ch.next(&self.m) {
+                case Result.Ok(v) { }
+                case Result.Err(e) { return Result.Err(self.fail(e)) }
+            }
+            if self.aside() { continue }
+            return Result.Err(self.m.kind == b'E' ? self.fail(readError(&self.m)) : self.unexpected())
+        }
+        return Result.Ok(true)
+    }
+
+    fn unexpected(self) -> PgError {
+        return self.fail(PgError(ErrorKind.Protocol, format("unexpected message `{:c}` from the server", self.m.kind)))
+    }
+
+    /// The ErrorResponse in `m`. After a FATAL one the server closes the connection, so nothing more is read then.
+    fn serverError(self) -> PgError {
+        local e := readError(&self.m)
+        if e.severity.equals("FATAL") || e.severity.equals("PANIC") { return self.fail(e) }
+        return e
+    }
+
+    /// Reads up to ReadyForQuery, throwing away the rest of an answer. `e` or an error found on the way is the result.
+    fn drain(self, e: Option<PgError>) -> Option<PgError> {
+        local failure := e
+        while !self.broken {
+            switch self.next() {
+                case Result.Ok(kind) {
+                    if kind == b'Z' {
+                        self.status = self.m.reader().byte()
+                        break
+                    }
+                    if kind == b'E' {
+                        local found := self.serverError()
+                        if failure.isNone() { failure = Option.Some(found) }
+                    }
+                }
+                case Result.Err(broke) { if failure.isNone() { failure = Option.Some(broke) } }
+            }
+        }
+        self.end()
+        return failure
+    }
+
+    // ---- statements -----------------------------------------------------------------------------------------------------
+
+    /// Adds Parse, Bind, Describe and Execute for `sql` to what is sent next, as far as the server does not know them already.
+    fn send(self, sql: str, p: *Params, limit: u32) -> Pending {
+        local out := &self.ch.out
+        self.clock++
+        local key := String(sql)
+        local hit := self.statements.get(key.clone())
+        if hit.isSome() {
+            local st := hit.unwrap()
+            st.used = self.clock
+            local sent := Pending(key, st.name.clone(), !st.known, st.columns.clone())
+            self.closeStale()
+            self.bind(&sent, p, limit)
+            return sent
+        }
+        local name := String()
+        if self.config.statementCache > 0 {
+            if self.statements.length() >= self.config.statementCache { self.evict() }
+            self.names++
+            name = format("xl{}", self.names)
+        }
+        self.closeStale()
+        putParse(out, name.asStr(), sql)
+        local st := Statement(name.clone())
+        st.used = self.clock
+        local sent := Pending(key.clone(), name, true, st.columns.clone())
+        if self.config.statementCache > 0 { self.statements.put(key, st) }
+        self.bind(&sent, p, limit)
+        return sent
+    }
+
+    fn closeStale(self) {
+        for name in self.stale { putCloseStatement(&self.ch.out, name.asStr()) }
+        self.stale.clear()
+    }
+
+    fn bind(self, sent: *Pending, p: *Params, limit: u32) {
+        local out := &self.ch.out
+        local at := beginMessage(out, b'B')
+        putText(out, "")
+        putText(out, sent.name.asStr())
+        putBe(out, p.count as u64, 2)
+        out.append(&p.formats)
+        putBe(out, p.count as u64, 2)
+        out.append(&p.values)
+        if sent.fresh {
+            putBe(out, 0, 2)                                    // the columns are not known yet: everything as text
+        } else {
+            local columns := &sent.columns.get().list
+            putBe(out, columns.length() as u64, 2)
+            for c in columns { putBe(out, c.binary ? 1 : 0, 2) }
+        }
+        endMessage(out, at)
+        if sent.fresh { putDescribePortal(out) }
+        putExecute(out, limit)
+    }
+
+    /// Drops the statement that was not used for the longest time.
+    fn evict(self) {
+        local oldest: Option<String> = Option.None
+        local used: u64 = 0xffffffffffffffff
+        for entry in self.statements {
+            if entry.1.used < used {
+                used = entry.1.used
+                oldest = Option.Some(entry.0.clone())
+            }
+        }
+        if oldest.isSome() {
+            local sql := oldest.unwrap()
+            self.forget(&sql)
+        }
+    }
+
+    /// Takes a statement out of the cache; the server is told with the next request.
+    fn forget(self, sql: *String) {
+        local st := self.statements.remove(sql.clone())
+        if st.isSome() { self.stale.push(st.unwrap().name.clone()) }
+    }
+
+    /// `forget` for a statement the server may not have accepted.
+    fn forgetUnknown(self, sql: *String) {
+        local st := self.statements.get(sql.clone())
+        if st.isSome() && !st.unwrap().known { self.forget(sql) }
+    }
+
+    /// The row count in the CommandComplete that is in `m`.
+    fn tagCount(self) -> u64 {
+        local r := self.m.reader()
+        return tagRows(r.text())
+    }
+
+    /// The server described the columns of `sent`: the later runs ask for bytea as binary, this one gets text.
+    fn learn(self, sent: *Pending) {
+        local hit := self.statements.get(sent.sql.clone())
+        if hit.isNone() { return }
+        local st := hit.unwrap()
+        if !st.name.equals(&sent.name) { return }
+        st.known = true
+        st.columns = sent.columns.clone()
+        local bytes := false
+        for c in sent.columns.get().list { if c.oid == OID_BYTEA { bytes = true } }
+        if !bytes { return }
+        local list := Vec<Column>()
+        for c in sent.columns.get().list {
+            local copy := Column()
+            copy.name = c.name.clone()
+            copy.table = c.table
+            copy.attribute = c.attribute
+            copy.oid = c.oid
+            copy.modifier = c.modifier
+            copy.binary = c.oid == OID_BYTEA
+            list.push(copy)
+        }
+        st.columns = rcOf(Columns(list))
+    }
+
+    /// Reads the answer to `sent` into `rows`, up to its end or the row limit. After an error the caller still has to reach
+    /// ReadyForQuery.
+    fn answer(self, sent: *Pending, rows: *Rows) -> Result<Outcome, PgError> {
+        while true {
+            switch self.next()? {
+                case b'1', b'2', b'3' { }                       // ParseComplete, BindComplete, CloseComplete
+                case b'T' {
+                    local columns := readColumns(&self.m)
+                    if columns.isNone() { return Result.Err(self.unexpected()) }
+                    sent.columns = rcOf(Columns(columns.unwrap()))
+                    rows.columns = sent.columns.clone()
+                    self.learn(sent)
+                }
+                case b'n' { self.learn(sent) }
+                case b'D' { if !rows.add(&self.m) { return Result.Err(self.unexpected()) } }
+                case b'C' {
+                    rows.tag = String(self.m.reader().text())
+                    rows.affected = tagRows(rows.tag.asStr())
+                    return Result.Ok(Outcome.Done)
+                }
+                case b'I' { return Result.Ok(Outcome.Done) }    // an empty statement
+                case b's' { return Result.Ok(Outcome.Suspended) }
+                case b'G' {                                     // the server waits for data and passes over a Sync meanwhile
+                    putCopyFail(&self.ch.out, "use copyIn for COPY FROM STDIN")
+                    self.flush()?
+                    self.copyRefused = true
+                }
+                case b'H', b'd', b'c' { }                       // COPY TO STDOUT outside copyOut: thrown away
+                case b'E' {
+                    local e := self.serverError()
+                    if sent.fresh { self.forget(&sent.sql) }
+                    return Result.Err(e)
+                }
+                default { return Result.Err(self.unexpected()) }
+            }
+        }
+        return Result.Ok(Outcome.Done)
+    }
+
+    /// Whether `e` only says that the prepared statement is out of date: the tables under it changed, or someone deallocated it.
+    fn outdated(self, sent: *Pending, e: *PgError, before: u8) -> bool {
+        if sent.fresh || self.broken || before != b'I' || !(e.is("0A000") || e.is("26000")) { return false }
+        self.forget(&sent.sql)
+        return true
+    }
+
+    /// Runs one statement to its end.
+    fn query(self, sql: str, p: *Params) -> Result<Rows, PgError> {
+        if p.count > 65535 { return Result.Err(PgError(ErrorKind.Config, "a statement has at most 65535 parameters")) }
+        self.begin()?
+        while true {
+            local before := self.status
+            local sent := self.send(sql, p, 0)
+            putEmpty(&self.ch.out, b'S')
+            local r := self.flush()
+            if r.isErr() {
+                self.end()
+                return Result.Err(r.unwrapErr())
+            }
+            local rows := Rows(sent.columns.clone())
+            local got := self.answer(&sent, &rows)
+            if self.copyRefused {
+                self.copyRefused = false
+                putEmpty(&self.ch.out, b'S')
+                self.flush()
+            }
+            local failure := self.drain(got.errOption())
+            if failure.isNone() { return Result.Ok(rows) }
+            local e := failure.unwrap()
+            if self.outdated(&sent, &e, before) {
+                self.begin()?
+                continue
+            }
+            return Result.Err(e)
+        }
+        return Result.Err(PgError(ErrorKind.Closed, "the connection is closed"))
+    }
+
+    /// Runs any number of statements separated by `;`, without parameters; the results of all of them.
+    fn script(self, sql: str) -> Result<Vec<Rows>, PgError> {
+        self.begin()?
+        putQuery(&self.ch.out, sql)
+        local r := self.flush()
+        if r.isErr() {
+            self.end()
+            return Result.Err(r.unwrapErr())
+        }
+        local all := Vec<Rows>()
+        local failure: Option<PgError> = Option.None
+        local rows := Rows(rcOf(Columns(Vec<Column>())))
+        while !self.broken {
+            local kind: u8 = 0
+            switch self.next() {
+                case Result.Ok(k) { kind = k }
+                case Result.Err(e) {
+                    if failure.isNone() { failure = Option.Some(e) }
+                    break
+                }
+            }
+            if kind == b'Z' {
+                self.status = self.m.reader().byte()
+                break
+            }
+            if kind == b'T' {
+                local columns := readColumns(&self.m)
+                if columns.isNone() {
+                    failure = Option.Some(self.unexpected())
+                    break
+                }
+                rows = Rows(rcOf(Columns(columns.unwrap())))
+            }
+            else if kind == b'D' {
+                if !rows.add(&self.m) {
+                    failure = Option.Some(self.unexpected())
+                    break
+                }
+            }
+            else if kind == b'C' {
+                rows.tag = String(self.m.reader().text())
+                rows.affected = tagRows(rows.tag.asStr())
+                all.push(rows)
+                rows = Rows(rcOf(Columns(Vec<Column>())))
+            }
+            else if kind == b'E' { failure = Option.Some(self.serverError()) }
+            else if kind == b'G' {
+                putCopyFail(&self.ch.out, "use copyIn for COPY FROM STDIN")
+                self.flush()
+            }
+        }
+        self.end()
+        if failure.isSome() { return Result.Err(failure.unwrap()) }
+        return Result.Ok(all)
+    }
+
+    /// Runs one statement of the driver's own.
+    fn command(self, sql: str) -> Result<bool, PgError> {
+        local r := self.script(sql)?
+        return Result.Ok(true)
+    }
+
+    // ---- logging in -----------------------------------------------------------------------------------------------------
+
+    fn login(self) -> Result<bool, PgError> {
+        self.busy = true
+        putStartup(&self.ch.out, &self.config)
+        self.flush()?
+        self.authenticate()?
+        while true {
+            switch self.next()? {
+                case b'K' {
+                    local r := self.m.reader()
+                    self.pid = r.word()
+                    self.key = String(r.rest())
+                }
+                case b'v' { }                                   // NegotiateProtocolVersion: 3.0 is what we asked for
+                case b'E' { return Result.Err(self.fail(readError(&self.m))) }
+                case b'Z' {
+                    self.status = self.m.reader().byte()
+                    self.end()
+                    return Result.Ok(true)
+                }
+                default { return Result.Err(self.unexpected()) }
+            }
+        }
+        return Result.Ok(true)
+    }
+
+    fn refuse(self, why: str) -> PgError { return self.fail(PgError(ErrorKind.Auth, why)) }
+
+    fn authenticate(self) -> Result<bool, PgError> {
+        local scram := Scram(nonce())
+        local (started, proven) = (false, false)
+        local password := &self.config.password
+        while true {
+            local kind := self.next()?
+            if kind == b'E' { return Result.Err(self.fail(readError(&self.m))) }
+            if kind == b'v' { continue }
+            if kind != b'R' { return Result.Err(self.unexpected()) }
+            local r := self.m.reader()
+            local step := r.word()
+            if step != 0 && step != 12 && password.length() == 0 {
+                return Result.Err(self.refuse("the server asks for a password and the configuration has none"))
+            }
+            switch step {
+                case 0 {                                        // AuthenticationOk
+                    if started && !proven { return Result.Err(self.refuse("the server did not prove that it knows the password")) }
+                    return Result.Ok(true)
+                }
+                case 3 { putPassword(&self.ch.out, password) }  // in clear text
+                case 5 {
+                    local answer := md5Password(&self.config.user, password, r.bytes(4))
+                    putPassword(&self.ch.out, &answer)
+                }
+                case 10 {                                       // SASL, with the mechanisms the server knows
+                    local found := false
+                    while r.ok && r.left() > 1 { if r.text() == "SCRAM-SHA-256" { found = true } }
+                    if !found { return Result.Err(self.refuse("the server offers no login mechanism that is supported")) }
+                    local first := scram.first()
+                    putSaslFirst(&self.ch.out, "SCRAM-SHA-256", &first)
+                    started = true
+                }
+                case 11 {
+                    local challenge := String(r.rest())
+                    local answer := scram.answer(&challenge, password)
+                    if !started || answer.isNone() { return Result.Err(self.refuse("a malformed SCRAM challenge")) }
+                    local reply := answer.unwrap()
+                    putSaslNext(&self.ch.out, &reply)
+                }
+                case 12 {
+                    local last := String(r.rest())
+                    proven = started && scram.verify(&last)
+                    if !proven { return Result.Err(self.refuse("the server did not prove that it knows the password")) }
+                    continue
+                }
+                default { return Result.Err(self.refuse(format("login method {} is not supported", step).asStr())) }
+            }
+            self.flush()?
+        }
+        return Result.Ok(true)
+    }
+}
+
+/// 24 random printable characters.
+fn nonce() -> String {
+    local raw: [u8; 18] = [0; 18]
+    sysRandom(&raw[0], 18)
+    local out := String(base64EncodedLen(18), 0)
+    out.len = base64Encode(&raw[0], 18, out.ptr)
+    return out
+}
+
+/// Connects and logs in, with TLS when `tls`.
+fn attempt(ctx: *FiberContext, config: *Config, tls: bool) -> Result<*Session, PgError> {
+    local ch := openChannel(ctx, &config.host, config.port)?
+    local s := new Session(ctx, config, ch)
+    s.busy = true                                               // no farewell before the login is done
+    if tls {
+        switch ch.startTls(&config.host) {
+            case Result.Ok(on) {
+                s.secure = on
+                if !on && config.sslMode == SslMode.Require {
+                    delete s
+                    return Result.Err(PgError(ErrorKind.Tls, "the server does not offer TLS"))
+                }
+            }
+            case Result.Err(e) {
+                delete s
+                return Result.Err(e)
+            }
+        }
+    }
+    local r := s.login()
+    if r.isErr() {
+        delete s
+        return Result.Err(r.unwrapErr())
+    }
+    return Result.Ok(s)
+}
+
+/// A new session on the heap.
+export fn openSession(ctx: *FiberContext, config: *Config) -> Result<*Session, PgError> {
+    local r: Result<*Session, PgError> = Result.Err(PgError(ErrorKind.TimedOut, "connecting: timed out"))
+    local work := || {
+        r = attempt(ctx, config, config.sslMode != SslMode.Disable)
+        if config.sslMode != SslMode.Prefer { return }
+        if failedWith(&r, ErrorKind.Tls) { r = attempt(ctx, config, false) }
+    }
+    if config.connectTimeout > 0 { ctx.timeout(config.connectTimeout, work) } else { work() }
+    return r
+}

@@ -1,0 +1,143 @@
+// Rows: the result of a query, held in memory; Row: one row of it.
+from "std" import String, Vec, Option, Result, Rc, format, panic
+from "error" import PgError, ErrorKind
+from "wire" import Column, Message
+from "values" import Raw, FromSql, decode
+
+/// Where a value lies in `Rows.data`. NULL has the length -1.
+struct Cell { at: usize, len: i32 }
+
+/// The columns of a result, shared between the prepared statement and its results.
+export class Columns {
+    list: Vec<Column>
+
+    fn init(self, list: Vec<Column>) { self.list = list }
+
+    /// The index of the column `name`, the first when several have it; -1 when none has.
+    fn find(self, name: str) -> i64 {
+        for c, i in self.list { if c.name.equals(name) { return i as i64 } }
+        return -1
+    }
+}
+
+/// The rows a statement returned. `for row in rows { }` goes through them; a `Row` lives as long as the `Rows` it is from.
+export class Rows {
+    columns: Rc<Columns>
+    affected: u64               // the number in the command tag: rows inserted, updated, deleted or selected
+    tag: String                 // the whole command tag, such as "INSERT 0 5"
+    data: String                // the values of all rows, one after the other
+    cells: Vec<Cell>
+    count: usize
+
+    fn init(self, columns: Rc<Columns>) { self.columns = columns }
+
+    fn length(self) -> usize { return self.count }
+    fn isEmpty(self) -> bool { return self.count == 0 }
+    fn width(self) -> usize { return self.columns.get().list.length() }
+
+    /// Column `i`: name, type and origin.
+    fn column(self, i: usize) -> *Column { return self.columns.get().list.get(i) }
+
+    /// Row `i`; panics when there is none.
+    fn get(self, i: usize) -> Row {
+        if i >= self.count { panic(format("xl-postgres: row {} of {}", i, self.count).cstr()) }
+        return Row { rows: self, index: i }
+    }
+
+    fn first(self) -> Option<Row> {
+        if self.count == 0 { return Option.None }
+        return Option.Some(Row { rows: self, index: 0 })
+    }
+
+    fn iter(self) -> RowIter { return RowIter { rows: self, at: 0 } }
+
+    /// Takes the DataRow `m`. False when it is malformed.
+    fn add(self, m: *Message) -> bool {
+        local r := m.reader()
+        local n := r.short()
+        if n != self.width() { return false }
+        for i in 0..n {
+            local len := r.word() as i32
+            self.cells.push(Cell { at: self.data.length(), len: len < 0 ? -1 : len })
+            if len > 0 { self.data.append(r.bytes(len as usize)) }
+        }
+        self.count++
+        return r.ok
+    }
+
+    /// Forgets the rows, not the columns.
+    fn reset(self) {
+        self.data.clear()
+        self.cells.clear()
+        self.count = 0
+    }
+}
+
+export struct RowIter { rows: *Rows, at: usize }
+
+impl RowIter {
+    fn next(self: *RowIter) -> Option<Row> {
+        if self.at >= self.rows.count { return Option.None }
+        self.at++
+        return Option.Some(Row { rows: self.rows, index: self.at - 1 })
+    }
+}
+
+/// One row. `get` and `at` panic when the column is missing or holds something else than a `T`; `tryGet` and `tryAt` return the error.
+export class Row {
+    rows: *Rows
+    index: usize
+
+    fn width(self) -> usize { return self.rows.width() }
+
+    /// Column `i` as the server sent it.
+    fn raw(self, i: usize) -> Raw {
+        local cell := self.rows.cells.get(self.index * self.width() + i)
+        local s := cell.len < 0 ? "" : self.rows.data.asStr()[cell.at..cell.at + cell.len as usize]
+        return Raw { data: s, null: cell.len < 0, binary: self.rows.column(i).binary }
+    }
+
+    fn isNull(self, i: usize) -> bool { return self.raw(i).null }
+
+    /// Column `i`, counted from 0, as a `T`.
+    fn tryAt<T: FromSql>(self, i: usize) -> Result<T, PgError> {
+        if i >= self.width() {
+            return Result.Err(PgError(ErrorKind.Decode, format("the result has {} columns, not a column {}", self.width(), i)))
+        }
+        local raw := self.raw(i)
+        local v := decode<T>(&raw)
+        if v.isSome() { return Result.Ok(v.unwrap()) }
+        local c := self.rows.column(i)
+        if raw.null { return Result.Err(PgError(ErrorKind.Decode, format("column `{}` is NULL: read it as an Option", &c.name))) }
+        return Result.Err(PgError(ErrorKind.Decode, format("column `{}` (type OID {}) does not hold the type asked for", &c.name, c.oid)))
+    }
+
+    fn tryGet<T: FromSql>(self, name: str) -> Result<T, PgError> {
+        local i := self.rows.columns.get().find(name)
+        if i < 0 { return Result.Err(PgError(ErrorKind.Decode, format("the result has no column `{}`", name))) }
+        return self.tryAt<T>(i as usize)
+    }
+
+    fn at<T: FromSql>(self, i: usize) -> T { return must(self.tryAt<T>(i)) }
+
+    /// The column `name` as a `T`: `row.get<String>("email")`, `row.get<Option<i64>>("parent")`.
+    fn get<T: FromSql>(self, name: str) -> T { return must(self.tryGet<T>(name)) }
+
+    /// Puts the column `name` into `*out`; the error when it does not fit. This is what `@fromRow` calls.
+    fn fill<T: FromSql>(self, out: *T, name: str) -> Option<PgError> {
+        switch self.tryGet<T>(name) {
+            case Result.Ok(v) {
+                *out = v
+                return Option.None
+            }
+            case Result.Err(e) { return Option.Some(e) }
+        }
+    }
+}
+
+fn must<T>(r: Result<T, PgError>) -> T {
+    switch r {
+        case Result.Ok(v) { return v }
+        case Result.Err(e) { panic(format("xl-postgres: {}", &e.message).cstr()) }
+    }
+}

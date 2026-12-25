@@ -1,0 +1,523 @@
+// Reading columns: which xlang type a value of the server becomes, and the types xlang has no own for (Timestamp, Date, TimeOfDay, Uuid,
+// Bytes). The server sends text, except for bytea columns of a prepared statement, which come as binary.
+from "std" import String, Vec, Option, toF64, toString, format, hexValue, uuidParse, uuidString, DateTime
+from "std" import daysFromCivil, civilFromDays, daysInMonth
+from "std/sys" import sysClockNanos
+from "params" import ToSql, Params, hexInto
+
+// OIDs of the built-in types that programs meet most (`Column.oid`); the full list is in the server's pg_type.
+export define OID_BOOL = 16
+export define OID_BYTEA = 17
+export define OID_INT8 = 20
+export define OID_INT2 = 21
+export define OID_INT4 = 23
+export define OID_TEXT = 25
+export define OID_JSON = 114
+export define OID_FLOAT4 = 700
+export define OID_FLOAT8 = 701
+export define OID_VARCHAR = 1043
+export define OID_DATE = 1082
+export define OID_TIME = 1083
+export define OID_TIMESTAMP = 1114
+export define OID_TIMESTAMPTZ = 1184
+export define OID_NUMERIC = 1700
+export define OID_UUID = 2950
+export define OID_JSONB = 3802
+
+/// A value as the server sent it.
+export struct Raw { data: str, null: bool, binary: bool }
+
+/// A type a column can be read as. `fromSql` fills `self`, which starts with all bytes zero, and is false when the value does not fit.
+export interface FromSql {
+    fn fromSql(self, raw: *Raw) -> bool
+}
+
+/// A `T` with all bytes zero, for `fromSql` to fill.
+export fn blank<T>() -> T {
+    local b: [u8; sizeOf(T)] = [0; sizeOf(T)]
+    return __builtin_read(&b[0] as *T)
+}
+
+/// The value as a `T`; None when it does not fit.
+export fn decode<T: FromSql>(raw: *Raw) -> Option<T> {
+    local v: T = blank<T>()
+    if !v.fromSql(raw) { return Option.None }
+    return Option.Some(v)
+}
+
+/// The text of a whole number between `-low` and `high`.
+fn whole(raw: *Raw, low: u64, high: u64, out: *i64) -> bool {
+    local s := raw.data
+    if raw.null || raw.binary { return false }
+    local minus := s.len > 0 && s[0] == b'-'
+    local i: usize = minus ? 1 : 0
+    if i == s.len { return false }
+    local limit := minus ? low : high
+    local v: u64 = 0
+    while i < s.len {
+        if s[i] < b'0' || s[i] > b'9' { return false }
+        local d := (s[i] - b'0') as u64
+        if v > (limit - d) / 10 || d > limit { return false }
+        v = v * 10 + d
+        i++
+    }
+    *out = (minus ? ~v + 1 : v) as i64
+    return true
+}
+
+impl FromSql for i16 {
+    fn fromSql(self, raw: *Raw) -> bool {
+        local v: i64 = 0
+        local ok := whole(raw, 32768, 32767, &v)
+        *self = v as i16
+        return ok
+    }
+}
+
+impl FromSql for i32 {
+    fn fromSql(self, raw: *Raw) -> bool {
+        local v: i64 = 0
+        local ok := whole(raw, 2147483648, 2147483647, &v)
+        *self = v as i32
+        return ok
+    }
+}
+
+impl FromSql for i64 { fn fromSql(self, raw: *Raw) -> bool { return whole(raw, 9223372036854775808, 9223372036854775807, self) } }
+
+impl FromSql for u32 {
+    fn fromSql(self, raw: *Raw) -> bool {
+        local v: i64 = 0
+        local ok := whole(raw, 0, 4294967295, &v)
+        *self = v as u32
+        return ok
+    }
+}
+
+impl FromSql for u64 { fn fromSql(self, raw: *Raw) -> bool { return whole(raw, 0, 18446744073709551615, self as *i64) } }
+
+impl FromSql for f64 {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null || raw.binary { return false }
+        local zero := 0.0
+        if raw.data == "NaN" { *self = zero / zero }
+        else if raw.data == "Infinity" { *self = 1.0 / zero }
+        else if raw.data == "-Infinity" { *self = -1.0 / zero }
+        else {
+            local s := String(raw.data)
+            return toF64(&s, self)
+        }
+        return true
+    }
+}
+
+impl FromSql for f32 {
+    fn fromSql(self, raw: *Raw) -> bool {
+        local v: f64 = 0.0
+        if !v.fromSql(raw) { return false }
+        *self = v as f32
+        return true
+    }
+}
+
+impl FromSql for bool {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null || raw.binary || (raw.data != "t" && raw.data != "f") { return false }
+        *self = raw.data == "t"
+        return true
+    }
+}
+
+/// Every type reads as a String: the text the server writes for it. Json, numeric, interval, inet and enums are read this way.
+impl FromSql for String {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null { return false }
+        if raw.binary {
+            self.append("\\x")
+            hexInto(self, raw.data)
+        } else {
+            self.append(raw.data)
+        }
+        return true
+    }
+}
+
+/// None for NULL. Every other type refuses NULL.
+impl<T: FromSql> FromSql for Option<T> {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null {
+            *self = Option.None
+            return true
+        }
+        *self = decode<T>(raw)
+        return self.isSome()
+    }
+}
+
+/// An array (https://www.postgresql.org/docs/current/arrays.html#ARRAYS-IO). One with several dimensions is a `Vec<Vec<T>>`, one that may
+/// hold NULL a `Vec<Option<T>>`.
+impl<T: FromSql> FromSql for Vec<T> {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null || raw.binary { return false }
+        local s := raw.data
+        local i: usize = 0
+        if s.len > 0 && s[0] == b'[' {                      // bounds that do not start at 1: "[0:1]={7,8}"
+            while i < s.len && s[i] != b'=' { i++ }
+            i++
+        }
+        if i >= s.len || s[i] != b'{' || s[s.len - 1] != b'}' { return false }
+        i++
+        local last := s.len - 1
+        while i < last {
+            local item := String()
+            local quoted := s[i] == b'"'
+            local depth: usize = 0
+            local inside := false                           // in quotes
+            while i < last && (inside || depth > 0 || s[i] != b',') {
+                local c := s[i]
+                if c == b'\\' && i + 1 < last {
+                    if depth > 0 { item.push(c) }           // a nested array is parsed again
+                    item.push(s[i + 1])
+                    i += 2
+                    continue
+                }
+                if c == b'"' {
+                    inside = !inside
+                    if depth > 0 { item.push(c) }
+                } else {
+                    if !inside && c == b'{' { depth++ }
+                    if !inside && c == b'}' { depth-- }
+                    item.push(c)
+                }
+                i++
+            }
+            i++
+            local one := Raw { data: item.asStr(), null: !quoted && item.equals("NULL"), binary: false }
+            local v := decode<T>(&one)
+            if v.isNone() { return false }
+            self.push(v.unwrap())
+        }
+        return true
+    }
+}
+
+/// The bytes of a bytea.
+export class Bytes {
+    data: String
+
+    fn init(self) { }
+    fn init(self, data: String) { self.data = data }
+}
+
+impl ToSql for Bytes { fn toSql(self, out: *Params) { out.binary(self.data.asStr()) } }
+
+impl FromSql for Bytes {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null { return false }
+        if raw.binary {
+            self.data.append(raw.data)
+            return true
+        }
+        local s := raw.data                                 // bytea_output = hex, the default
+        if s.len < 2 || s[0] != b'\\' || s[1] != b'x' || s.len % 2 != 0 { return false }
+        self.data.reserve(s.len / 2)
+        for i in 1..s.len / 2 {
+            local (hi, lo) = (hexValue(s[i * 2]), hexValue(s[i * 2 + 1]))
+            if hi < 0 || lo < 0 { return false }
+            self.data.push((hi * 16 + lo) as u8)
+        }
+        return true
+    }
+}
+
+export struct Uuid { bytes: [u8; 16] }
+
+/// Reads the 8-4-4-4-12 form.
+export fn parseUuid(s: str) -> Option<Uuid> {
+    local u := Uuid { bytes: [0; 16] }
+    if !uuidParse(s.ptr, s.len, &u.bytes[0]) { return Option.None }
+    return Option.Some(u)
+}
+
+impl Uuid {
+    fn text(self: *Uuid) -> String {
+        local s := String(37, 0)
+        uuidString(&self.bytes[0], s.ptr)
+        s.len = 36
+        return s
+    }
+}
+
+impl ToSql for Uuid {
+    fn toSql(self, out: *Params) {
+        local s := self.text()
+        out.text(s.asStr())
+    }
+}
+
+impl FromSql for Uuid {
+    fn fromSql(self, raw: *Raw) -> bool { return !raw.null && !raw.binary && uuidParse(raw.data.ptr, raw.data.len, &self.bytes[0]) }
+}
+
+export define MICROS = 1000000                              // in a second
+export define DAY_MICROS = 86400000000
+export define INFINITE = 9223372036854775807                // `Timestamp.micros` of 'infinity'; the negative of it is '-infinity'
+
+/// A moment, in microseconds since 1970-01-01 00:00 UTC: a timestamptz. A timestamp without time zone is taken as UTC.
+export struct Timestamp { micros: i64 }
+
+/// A day, counted from 1970-01-01.
+export struct Date { days: i32 }
+
+/// Microseconds since midnight: a time without time zone.
+export struct TimeOfDay { micros: i64 }
+
+/// The current time.
+export fn now() -> Timestamp { return Timestamp { micros: sysClockNanos() / 1000 } }
+
+export fn date(year: i64, month: i32, day: i32) -> Date { return Date { days: daysFromCivil(year, month, day) as i32 } }
+
+export fn timestamp(year: i64, month: i32, day: i32, hour: i32, minute: i32, second: i32) -> Timestamp {
+    local seconds := daysFromCivil(year, month, day) * 86400 + (hour * 3600 + minute * 60 + second) as i64
+    return Timestamp { micros: seconds * MICROS }
+}
+
+/// `a / b` and `a % b` rounded down, for moments before 1970.
+fn floorDiv(a: i64, b: i64) -> (i64, i64) {
+    local q := a / b
+    local r := a - q * b
+    return r < 0 ? (q - 1, r + b) : (q, r)
+}
+
+fn padded(out: *String, v: i64, width: usize) {
+    local s := toString(v)
+    for i in s.length()..width { out.push(b'0') }
+    out.append(&s)
+}
+
+/// "2024-02-29"; the year before 1 is "0001", with " BC" to come at the end of the whole text.
+fn putDate(out: *String, d: *DateTime) {
+    padded(out, d.year > 0 ? d.year : 1 - d.year, 4)
+    out.push(b'-')
+    padded(out, d.month as i64, 2)
+    out.push(b'-')
+    padded(out, d.day as i64, 2)
+}
+
+/// "13:05:00" or "13:05:00.25".
+fn putTime(out: *String, micros: i64) {
+    local seconds := micros / MICROS
+    padded(out, seconds / 3600, 2)
+    out.push(b':')
+    padded(out, seconds / 60 % 60, 2)
+    out.push(b':')
+    padded(out, seconds % 60, 2)
+    local fraction := micros % MICROS
+    if fraction == 0 { return }
+    out.push(b'.')
+    padded(out, fraction, 6)
+    while out.at(out.length() - 1) == b'0' {
+        out.len--
+        out.ptr[out.len] = 0
+    }
+}
+
+impl Timestamp {
+    /// The date and time in UTC, without the fraction of the second.
+    fn dateTime(self: *Timestamp) -> DateTime {
+        local (days, rest) = floorDiv(self.micros, DAY_MICROS)
+        local d := civilFromDays(days)
+        local seconds := (rest / MICROS) as i32
+        d.hour = seconds / 3600
+        d.minute = seconds / 60 % 60
+        d.second = seconds % 60
+        return d
+    }
+
+    fn unixSeconds(self: *Timestamp) -> i64 {
+        local (s, r) = floorDiv(self.micros, MICROS)
+        return s
+    }
+
+    /// "2024-02-29 13:05:00.25+00", as PostgreSQL writes it.
+    fn text(self: *Timestamp) -> String {
+        if self.micros == INFINITE { return String("infinity") }
+        if self.micros == 0 - INFINITE { return String("-infinity") }
+        local out := String()
+        local (days, rest) = floorDiv(self.micros, DAY_MICROS)
+        local d := civilFromDays(days)
+        putDate(&out, &d)
+        out.push(b' ')
+        putTime(&out, rest)
+        out.append("+00")
+        if d.year <= 0 { out.append(" BC") }
+        return out
+    }
+}
+
+impl Date {
+    fn dateTime(self: *Date) -> DateTime { return civilFromDays(self.days as i64) }
+
+    /// "2024-02-29".
+    fn text(self: *Date) -> String {
+        local out := String()
+        local d := self.dateTime()
+        putDate(&out, &d)
+        if d.year <= 0 { out.append(" BC") }
+        return out
+    }
+}
+
+impl TimeOfDay {
+    /// "13:05:00.25".
+    fn text(self: *TimeOfDay) -> String {
+        local out := String()
+        putTime(&out, self.micros)
+        return out
+    }
+}
+
+impl ToSql for Timestamp {
+    fn toSql(self, out: *Params) {
+        local s := self.text()
+        out.text(s.asStr())
+    }
+}
+
+impl ToSql for Date {
+    fn toSql(self, out: *Params) {
+        local s := self.text()
+        out.text(s.asStr())
+    }
+}
+
+impl ToSql for TimeOfDay {
+    fn toSql(self, out: *Params) {
+        local s := self.text()
+        out.text(s.asStr())
+    }
+}
+
+/// Reads the ISO forms of dates and times from left to right.
+struct Scan { s: str, at: usize, ok: bool }
+
+impl Scan {
+    fn peek(self: *Scan) -> u8 { return self.at < self.s.len ? self.s[self.at] : 0 }
+
+    fn skip(self: *Scan, c: u8) -> bool {
+        if self.peek() != c || self.at >= self.s.len { return false }
+        self.at++
+        return true
+    }
+
+    fn need(self: *Scan, c: u8) { if !self.skip(c) { self.ok = false } }
+
+    /// `least` to `most` digits.
+    fn digits(self: *Scan, least: usize, most: usize) -> i64 {
+        local v: i64 = 0
+        local n: usize = 0
+        while n < most && self.peek() >= b'0' && self.peek() <= b'9' {
+            v = v * 10 + (self.peek() - b'0') as i64
+            self.at++
+            n++
+        }
+        if n < least { self.ok = false }
+        return v
+    }
+
+    /// Days since 1970. `bc` when the text ends with " BC".
+    fn date(self: *Scan, bc: bool) -> i64 {
+        local year := self.digits(4, 7)
+        self.need(b'-')
+        local month := self.digits(2, 2) as i32
+        self.need(b'-')
+        local day := self.digits(2, 2) as i32
+        if bc { year = 1 - year }
+        if !self.ok || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) {
+            self.ok = false
+            return 0
+        }
+        return daysFromCivil(year, month, day)
+    }
+
+    /// Microseconds since midnight.
+    fn time(self: *Scan) -> i64 {
+        local hour := self.digits(2, 2)
+        self.need(b':')
+        local minute := self.digits(2, 2)
+        self.need(b':')
+        local second := self.digits(2, 2)
+        local micros: i64 = 0
+        if self.skip(b'.') {
+            local first := self.at
+            micros = self.digits(1, 6)
+            for i in self.at - first..6 { micros *= 10 }
+        }
+        if hour > 24 || minute > 59 || second > 60 { self.ok = false }
+        return (hour * 3600 + minute * 60 + second) * MICROS + micros
+    }
+
+    /// "+02", "-05:30", "+00:19:32", or nothing: microseconds east of UTC.
+    fn offset(self: *Scan) -> i64 {
+        local minus := self.peek() == b'-'
+        if !minus && self.peek() != b'+' { return 0 }
+        self.at++
+        local seconds := self.digits(2, 2) * 3600
+        if self.skip(b':') { seconds += self.digits(2, 2) * 60 }
+        if self.skip(b':') { seconds += self.digits(2, 2) }
+        return (minus ? 0 - seconds : seconds) * MICROS
+    }
+
+    /// Whether everything was read, except for a " BC" already seen.
+    fn done(self: *Scan, bc: bool) -> bool { return self.ok && self.at + (bc ? 3 : 0) == self.s.len }
+}
+
+fn isBc(s: str) -> bool { return s.len > 3 && s[s.len - 3..s.len] == " BC" }
+
+/// Reads "2024-02-29 13:05:00.25+01", also with a `T` between date and time and a `Z` at the end. Without an offset it is UTC.
+export fn parseTimestamp(s: str) -> Option<Timestamp> {
+    if s == "infinity" { return Option.Some(Timestamp { micros: INFINITE }) }
+    if s == "-infinity" { return Option.Some(Timestamp { micros: 0 - INFINITE }) }
+    local bc := isBc(s)
+    local r := Scan { s: s, at: 0, ok: true }
+    local days := r.date(bc)
+    if !r.skip(b'T') { r.need(b' ') }
+    local micros := r.time()
+    if !r.skip(b'Z') { micros -= r.offset() }
+    if !r.done(bc) { return Option.None }
+    return Option.Some(Timestamp { micros: days * DAY_MICROS + micros })
+}
+
+/// Reads "2024-02-29".
+export fn parseDate(s: str) -> Option<Date> {
+    local bc := isBc(s)
+    local r := Scan { s: s, at: 0, ok: true }
+    local days := r.date(bc)
+    if !r.done(bc) { return Option.None }
+    return Option.Some(Date { days: days as i32 })
+}
+
+impl FromSql for Timestamp {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null || raw.binary { return false }
+        local t := parseTimestamp(raw.data)
+        return t.take(self)
+    }
+}
+
+impl FromSql for Date {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null || raw.binary { return false }
+        local d := parseDate(raw.data)
+        return d.take(self)
+    }
+}
+
+impl FromSql for TimeOfDay {
+    fn fromSql(self, raw: *Raw) -> bool {
+        if raw.null || raw.binary { return false }
+        local r := Scan { s: raw.data, at: 0, ok: true }
+        self.micros = r.time()
+        return r.done(false)
+    }
+}
