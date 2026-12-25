@@ -8,7 +8,7 @@ from "../src/wire" import Message, beginMessage, endMessage, putText, putStartup
 from "../src/scram" import Scram, md5Password
 
 fn versionString(t: *T) {
-    expectEqStr(t, version(), "0.1.0") // x-release-please-version
+    expectEqStr(t, version(), "0.1.1") // x-release-please-version
 }
 
 // ---- URLs ---------------------------------------------------------------------------------------------------------------
