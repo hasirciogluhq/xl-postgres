@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/hasirciogluhq/xl-postgres/compare/v0.2.0...v0.2.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **ci:** publish release tags to the package index ([6e76f47](https://github.com/hasirciogluhq/xl-postgres/commit/6e76f4793ddc095846d7795411f94d8fe183be9a))
+
 ## [0.2.0](https://github.com/hasirciogluhq/xl-postgres/compare/v0.1.1...v0.2.0) (2026-12-29)
 
 
