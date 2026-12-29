@@ -1,8 +1,9 @@
 // The driver against a real PostgreSQL server, the one `test/server.sh` starts: XLPG_PORT is its port, XLPG_CA its CA certificate.
 from "std" import Suite, T, suiteInit, test, suiteRun, expectEq, expectEqStr, expectTrue, expectFalse, String, Vec, Option, Result
-from "std" import println, format, trustSetBundlePem, panic
+from "std" import println, format, panic
 from "std/os/env" import get as environment
 from "std/io" import fsReadAllString
+from "github.com/hasirciogluhq/xl-xls" import trustSetBundlePem
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, nowMs
 from "github.com/hasirciogluhq/xl-postgres" import openConnection, openPool, poolOptions, Connection, Pool, Executor, Transaction, params
 from "github.com/hasirciogluhq/xl-postgres" import PgError, ErrorKind, Row, Rows, Batch, TxOptions, Isolation, Bytes, Timestamp, Date
