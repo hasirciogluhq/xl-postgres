@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/hasirciogluhq/xl-postgres/compare/v0.1.1...v0.2.0) (2026-12-29)
+
+
+### Features
+
+* use xl-fiber v0.8.1 and the TLS of xl-xls, because std v2 has none ([#7](https://github.com/hasirciogluhq/xl-postgres/issues/7)) ([5206af2](https://github.com/hasirciogluhq/xl-postgres/commit/5206af28951f4bbc5442a63b79867b31ea19a0eb))
+
 ## [0.1.1](https://github.com/hasirciogluhq/xl-postgres/compare/v0.1.0...v0.1.1) (2026-12-25)
 
 
