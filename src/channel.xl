@@ -1,7 +1,7 @@
 // Channel: the byte stream to the server, in plain text or TLS, cut into messages.
-from "std" import String, Result, TlsConn, TlsTransport, tlsClientOver, tlsRead, tlsWrite, tlsClose, tlsErrorText
-from "std/tls" import trustErrorText, TLS_ERR_CERT
-from "std" import TLS_OK, TLS_ERR_IO, TLS_1_2, TLS_1_3, format, fromC, fromParts
+from "std" import String, Result, format, fromC, fromParts
+from "github.com/hasirciogluhq/xl-xls" import TlsConn, TlsTransport, tlsClientOver, tlsRead, tlsWrite, tlsClose, tlsErrorText, trustErrorText
+from "github.com/hasirciogluhq/xl-xls" import TLS_OK, TLS_ERR_IO, TLS_ERR_CERT, TLS_1_2, TLS_1_3
 from "std/encoding/endian" import readBe
 from "std/sys" import sysSetNoDelay
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext

@@ -3,8 +3,8 @@
 An asynchronous PostgreSQL driver with a connection pool for [xlang](https://github.com/hasirciogluhq/xlang), on the fibers of
 [xl-fiber](https://github.com/hasirciogluhq/xl-fiber). It plays the role tokio-postgres and sqlx play for Rust.
 
-It speaks the PostgreSQL protocol itself. There is no libpq, no OpenSSL and no other C library behind it: TLS, SCRAM and the rest are
-xlang code from the standard library.
+It speaks the PostgreSQL protocol itself. There is no libpq, no OpenSSL and no other C library behind it: TLS comes from
+[xl-xls](https://github.com/hasirciogluhq/xl-xls), and SCRAM and the rest are xlang code too.
 
 A query waits like any other call, and only its fiber waits: there is no `async` or `await`.
 
@@ -14,7 +14,7 @@ A query waits like any other call, and only its fiber waits: there is no `async`
 xl pkg install github.com/hasirciogluhq/xl-postgres
 ```
 
-It needs xl-std v1.9.0 or newer.
+It needs xl-std v2.0.0 or newer.
 
 ## Example
 
@@ -127,7 +127,7 @@ A parameter takes the type the statement gives it. Types of your own implement `
 | `search_path`, `options` | Settings the session starts with |
 
 `require` always verifies the certificate and the name, unlike the mode of that name in libpq. A certificate authority of your own is
-added for the whole program with `trustSetBundle` of the standard library.
+added for the whole program with `trustSetBundle` of xl-xls.
 
 ## Limits
 

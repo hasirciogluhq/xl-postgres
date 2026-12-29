@@ -5,8 +5,8 @@ An asynchronous PostgreSQL driver with a connection pool for xlang, on xl-fiber.
 ## Rules
 
 - Repo content is English. User chat is Turkish.
-- No libpq, no OpenSSL, no other external library, neither linked nor loaded. TLS and cryptography come from the standard library, and
-  only `channel.xl` touches TLS.
+- No libpq, no OpenSSL, no other external library, neither linked nor loaded. TLS comes from xl-xls and cryptography from
+  the standard library; only `channel.xl` touches TLS.
 - Works with every PostgreSQL version of the README table, in its default configuration.
 - Modern, compact xlang. File edits use the built-in Read/Edit/Write tools.
 - Never add `Co-Authored-By` trailers or any AI attribution to commits, pull requests or files.
